@@ -16,13 +16,32 @@ typedef struct NightBackendVTable {
     void (*present)(const uint32_t* rgba_pixels, int32_t width, int32_t height);
 } NightBackendVTable;
 
+typedef struct NightPBRVertex {
+    float position[3];
+    float normal[3];
+    float base_color[4];
+    float metallic;
+    float roughness;
+    float ambient_occlusion;
+} NightPBRVertex;
+
+typedef struct NightGamepadState {
+    bool connected;
+    uint32_t buttons;
+    uint32_t buttons_previous;
+    float axes[NIGHT_GAMEPAD_AXIS_COUNT];
+} NightGamepadState;
+
 typedef struct NightState {
     bool initialized;
     bool should_close;
     NightConfig config;
+    uint8_t* asset_archive;
+    size_t asset_archive_size;
     NightPlatform platform;
     NightBackend active_backend;
     const NightBackendVTable* backend_vt;
+    NightWindowStyle window_style;
 
     void* native_window;
     int32_t width;
@@ -32,6 +51,10 @@ typedef struct NightState {
 
     /* Software framebuffer (RGBA8) used by CPU rasterizer & uploaded by DX11/DX12/GL/Vulkan/Metal/WebGL2/WebGL1 */
     uint32_t* framebuffer;
+    uint32_t* overlay_framebuffer;
+    uint32_t* draw_target;
+    uint32_t* window_scratch;
+    size_t window_scratch_capacity;
     float* depthbuffer;
     int32_t fb_width;
     int32_t fb_height;
@@ -40,6 +63,10 @@ typedef struct NightState {
     NightMat4 view_proj;
     NightVec3 cam_eye;
     bool camera_set;
+    NightDirectionalLight directional_light;
+    NightPBRVertex* pbr_vertices;
+    size_t pbr_vertex_count;
+    size_t pbr_vertex_capacity;
 
     /* Input state */
     bool keys_down[512];
@@ -47,6 +74,8 @@ typedef struct NightState {
     NightVec2 mouse_pos;
     bool mouse_down[4];
     bool mouse_prev[4];
+    NightGamepadState gamepads[NIGHT_MAX_GAMEPADS];
+    NightTouchPoint touches[NIGHT_MAX_TOUCHES];
 
     /* SystemUI state */
     NightSystemUITheme systemui_theme;
@@ -54,6 +83,7 @@ typedef struct NightState {
     char toast_msg[256];
     float toast_timer;
     float toast_duration;
+    bool snackbar_active;
 
     bool dialog_active;
     char dialog_title[128];
@@ -68,9 +98,35 @@ bool night_platform_window_create(const char* title, int32_t width, int32_t heig
 void night_platform_window_destroy(void);
 bool night_platform_window_poll(void);
 double night_platform_get_time_sec(void);
+void night_platform_apply_resize(int32_t width, int32_t height);
+void night_platform_apply_key(int32_t virtual_key, bool down);
+void night_platform_apply_mouse_position(int32_t x, int32_t y);
+void night_platform_apply_mouse_button(int32_t button, bool down);
+void night_platform_apply_gamepad(int32_t gamepad, bool connected,
+                                  uint32_t buttons, const float* axes);
+void night_platform_apply_touch(int32_t id, float x, float y, bool down);
+bool night_platform_vibrate(float duration_sec, float intensity);
+bool night_platform_gamepad_rumble(int32_t gamepad, float low_frequency,
+                                   float high_frequency, float duration_sec);
+void night_platform_present_pixels(const uint32_t* rgba_pixels,
+                                   int32_t width, int32_t height);
 
 /* Framebuffer / 2D primitive helpers (used by App, UI, and SystemUI layers) */
-void night_fb_resize(int32_t w, int32_t h);
+bool night_fb_resize(int32_t w, int32_t h);
+uint32_t* night_fb_set_draw_target(uint32_t* target);
+void night_fb_composite_overlay(void);
+bool night_assets_open(const char* path);
+void night_assets_close(void);
+bool night_audio_platform_play_ogg(const uint8_t* data, size_t size,
+                                   float volume, bool loop);
+void night_audio_platform_stop(void);
+void night_audio_platform_pause(void);
+void night_audio_platform_resume(void);
+bool night_audio_platform_is_playing(void);
+void night_audio_platform_set_volume(float volume);
+void night_audio_platform_shutdown(void);
+void night_fb_blit_rgba(const uint32_t* pixels, int32_t width, int32_t height,
+                        int32_t x, int32_t y);
 void night_fb_clear(NightColor c);
 void night_fb_fill_rect(float x, float y, float w, float h, NightColor c);
 void night_fb_fill_rounded_rect(float x, float y, float w, float h, float radius, NightColor c);
@@ -83,6 +139,9 @@ float night_fb_measure_text(const char* text, float scale);
 
 /* Layer tick & render */
 void night_systemui_update_and_draw(float dt);
+bool night_window_reserve_scratch(int32_t width, int32_t height);
+void night_window_update_and_draw(void);
+void night_window_get_content_rect(int32_t* x, int32_t* y, int32_t* width, int32_t* height);
 
 /* Available Backend VTables */
 const NightBackendVTable* night_backend_cpu_vt(void);

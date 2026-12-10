@@ -1,5 +1,7 @@
 #include "night_internal.h"
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 NIGHT_API void night_app_clear(NightColor color) {
     night_fb_clear(color);
@@ -57,6 +59,11 @@ static NightVec3 transform_vertex(NightVec3 v, NightVec3 pos, NightVec3 rot, Nig
     float z2 = -v.x * sy + v.z * cy;
     v.x = x2; v.z = z2;
 
+    float cz = cosf(rot.z), sz = sinf(rot.z);
+    float x3 = v.x * cz - v.y * sz;
+    float y3 = v.x * sz + v.y * cz;
+    v.x = x3; v.y = y3;
+
     return night_vec3(v.x + pos.x, v.y + pos.y, v.z + pos.z);
 }
 
@@ -92,6 +99,138 @@ NIGHT_API void night_app_draw_cube(NightVec3 position, NightVec3 rotation_rad, N
         night_fb_draw_triangle_3d(tv[faces[f][0]], tv[faces[f][1]], tv[faces[f][2]], fc);
         night_fb_draw_triangle_3d(tv[faces[f][0]], tv[faces[f][2]], tv[faces[f][3]], fc);
     }
+}
+
+static NightVec3 rotate_direction(NightVec3 v, NightVec3 rotation) {
+    float cx = cosf(rotation.x), sx = sinf(rotation.x);
+    float y = v.y * cx - v.z * sx;
+    float z = v.y * sx + v.z * cx;
+    v.y = y;
+    v.z = z;
+
+    float cy = cosf(rotation.y), sy = sinf(rotation.y);
+    float x = v.x * cy + v.z * sy;
+    z = -v.x * sy + v.z * cy;
+    v.x = x;
+    v.z = z;
+
+    float cz = cosf(rotation.z), sz = sinf(rotation.z);
+    x = v.x * cz - v.y * sz;
+    y = v.x * sz + v.y * cz;
+    return night_vec3_norm(night_vec3(x, y, v.z));
+}
+
+static float clamp_pbr_value(float value, float minimum, float maximum) {
+    if (value < minimum) return minimum;
+    if (value > maximum) return maximum;
+    return value;
+}
+
+static bool append_pbr_vertex(NightVec3 position, NightVec3 normal,
+                              NightPBRMaterial material) {
+    if (g_night.pbr_vertex_count == SIZE_MAX / sizeof(*g_night.pbr_vertices)) {
+        return false;
+    }
+    if (g_night.pbr_vertex_count == g_night.pbr_vertex_capacity) {
+        size_t next_capacity = g_night.pbr_vertex_capacity
+            ? g_night.pbr_vertex_capacity * 2
+            : 36;
+        if (next_capacity < g_night.pbr_vertex_capacity ||
+            next_capacity > SIZE_MAX / sizeof(*g_night.pbr_vertices)) {
+            return false;
+        }
+        NightPBRVertex* vertices = (NightPBRVertex*)realloc(
+            g_night.pbr_vertices, next_capacity * sizeof(*vertices));
+        if (!vertices) return false;
+        g_night.pbr_vertices = vertices;
+        g_night.pbr_vertex_capacity = next_capacity;
+    }
+
+    NightPBRVertex* vertex = &g_night.pbr_vertices[g_night.pbr_vertex_count++];
+    vertex->position[0] = position.x;
+    vertex->position[1] = position.y;
+    vertex->position[2] = position.z;
+    vertex->normal[0] = normal.x;
+    vertex->normal[1] = normal.y;
+    vertex->normal[2] = normal.z;
+    vertex->base_color[0] = (float)material.base_color.r / 255.0f;
+    vertex->base_color[1] = (float)material.base_color.g / 255.0f;
+    vertex->base_color[2] = (float)material.base_color.b / 255.0f;
+    vertex->base_color[3] = 1.0f;
+    vertex->metallic = material.metallic;
+    vertex->roughness = material.roughness;
+    vertex->ambient_occlusion = material.ambient_occlusion;
+    return true;
+}
+
+NIGHT_API bool night_app_draw_cube_pbr(NightVec3 position, NightVec3 rotation_rad,
+                                       NightVec3 scale, NightPBRMaterial material) {
+    static const NightVec3 verts[8] = {
+        {-0.5f,-0.5f, 0.5f}, { 0.5f,-0.5f, 0.5f}, { 0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f},
+        {-0.5f,-0.5f,-0.5f}, { 0.5f,-0.5f,-0.5f}, { 0.5f, 0.5f,-0.5f}, {-0.5f, 0.5f,-0.5f}
+    };
+    static const int faces[6][4] = {
+        {0, 1, 2, 3}, {5, 4, 7, 6}, {4, 0, 3, 7},
+        {1, 5, 6, 2}, {3, 2, 6, 7}, {4, 5, 1, 0}
+    };
+
+    if (g_night.active_backend != NIGHT_BACKEND_DX11 ||
+        g_night.window_style != NIGHT_WINDOW_STYLE_NATIVE ||
+        !isfinite(material.metallic) || !isfinite(material.roughness) ||
+        !isfinite(material.ambient_occlusion) ||
+        !isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z) ||
+        !isfinite(rotation_rad.x) || !isfinite(rotation_rad.y) || !isfinite(rotation_rad.z) ||
+        !isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z) ||
+        fabsf(scale.x) < 1.0e-6f || fabsf(scale.y) < 1.0e-6f ||
+        fabsf(scale.z) < 1.0e-6f) {
+        return false;
+    }
+
+    material.metallic = clamp_pbr_value(material.metallic, 0.0f, 1.0f);
+    material.roughness = clamp_pbr_value(material.roughness, 0.04f, 1.0f);
+    material.ambient_occlusion = clamp_pbr_value(material.ambient_occlusion, 0.0f, 1.0f);
+    if (!g_night.camera_set) {
+        night_app_set_camera(night_vec3(0, 2, 5), night_vec3(0, 0, 0), 60.0f);
+    }
+
+    size_t initial_count = g_night.pbr_vertex_count;
+    for (int face = 0; face < 6; ++face) {
+        NightVec3 edge_a = night_vec3_sub(verts[faces[face][1]], verts[faces[face][0]]);
+        NightVec3 edge_b = night_vec3_sub(verts[faces[face][2]], verts[faces[face][0]]);
+        NightVec3 local_normal = night_vec3_norm(night_vec3_cross(edge_a, edge_b));
+        NightVec3 scaled_normal = night_vec3(
+            local_normal.x / scale.x,
+            local_normal.y / scale.y,
+            local_normal.z / scale.z);
+        NightVec3 normal = rotate_direction(scaled_normal, rotation_rad);
+        const int triangles[2][3] = {
+            {faces[face][0], faces[face][1], faces[face][2]},
+            {faces[face][0], faces[face][2], faces[face][3]}
+        };
+        for (int triangle = 0; triangle < 2; ++triangle) {
+            for (int corner = 0; corner < 3; ++corner) {
+                NightVec3 world = transform_vertex(
+                    verts[triangles[triangle][corner]], position, rotation_rad, scale);
+                if (!append_pbr_vertex(world, normal, material)) {
+                    g_night.pbr_vertex_count = initial_count;
+                    fprintf(stderr, "[NightFramework] Could not grow the PBR vertex queue.\n");
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+NIGHT_API void night_app_set_directional_light(NightDirectionalLight light) {
+    float direction_length = night_vec3_len(light.direction);
+    if (!isfinite(direction_length) || direction_length < 1.0e-6f ||
+        !isfinite(light.intensity) || light.intensity < 0.0f) {
+        fprintf(stderr, "[NightFramework] Invalid directional light parameters.\n");
+        return;
+    }
+    light.direction = night_vec3_scale(light.direction, 1.0f / direction_length);
+    g_night.directional_light = light;
 }
 
 NIGHT_API void night_app_draw_rect_2d(NightRect rect, NightColor color) {

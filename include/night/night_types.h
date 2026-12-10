@@ -4,14 +4,17 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "night_math.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /* DLL export/import macro */
-#if defined(_WIN32) && !defined(NIGHT_STATIC)
-  #ifdef NIGHT_EXPORTS
+#if defined(_WIN32)
+  #if defined(NIGHT_STATIC)
+    #define NIGHT_API
+  #elif defined(NIGHT_EXPORTS)
     #define NIGHT_API __declspec(dllexport)
   #else
     #define NIGHT_API __declspec(dllimport)
@@ -31,7 +34,8 @@ typedef enum NightPlatform {
     NIGHT_PLATFORM_IOS,
     NIGHT_PLATFORM_MACOS,
     NIGHT_PLATFORM_WEB,
-    NIGHT_PLATFORM_SWITCH
+    NIGHT_PLATFORM_SWITCH,
+    NIGHT_PLATFORM_LINUX
 } NightPlatform;
 
 /* Render Backend (switchable per platform) */
@@ -59,10 +63,14 @@ typedef enum NightLayer {
 typedef enum NightSystemUITheme {
     NIGHT_THEME_MATERIAL_YOU = 0,       /* Material You / Material Expressive */
     NIGHT_THEME_MATERIAL_EXPRESSIVE = 1,
-    NIGHT_THEME_WINUI3 = 2,             /* Windows 11 WinUI 3 Fluent */
-    NIGHT_THEME_LIQUID_GLASS = 3,       /* Apple LiquidGlass translucent */
-    NIGHT_THEME_CUSTOM = 4
+    NIGHT_THEME_LIQUID_GLASS = 2,       /* Apple LiquidGlass translucent */
+    NIGHT_THEME_CUSTOM = 3
 } NightSystemUITheme;
+
+typedef enum NightWindowStyle {
+    NIGHT_WINDOW_STYLE_NATIVE = 0,
+    NIGHT_WINDOW_STYLE_LIQUID_GLASS = 1
+} NightWindowStyle;
 
 /* Input Keys (subset for cross-platform games) */
 typedef enum NightKey {
@@ -73,6 +81,8 @@ typedef enum NightKey {
     NIGHT_KEY_D = 'D',
     NIGHT_KEY_Q = 'Q',
     NIGHT_KEY_E = 'E',
+    NIGHT_KEY_M = 'M',
+    NIGHT_KEY_V = 'V',
     NIGHT_KEY_SPACE = 32,
     NIGHT_KEY_ESCAPE = 27,
     NIGHT_KEY_ENTER = 13,
@@ -94,10 +104,15 @@ typedef enum NightKey {
 
 typedef struct NightConfig {
     const char* title;
+    const char* assetsPak;
+    const char* startupMusic;
+    float startupMusicVolume;
+    bool startupMusicLoop;
     int32_t width;
     int32_t height;
     NightBackend preferred_backend;
     NightSystemUITheme system_ui_theme;
+    NightWindowStyle window_style;
     bool enable_audio;
     bool vsync;
     bool resizable;
@@ -109,6 +124,59 @@ typedef struct NightColor {
     uint8_t b;
     uint8_t a;
 } NightColor;
+
+typedef struct NightPBRMaterial {
+    NightColor base_color;
+    float metallic;
+    float roughness;
+    float ambient_occlusion;
+} NightPBRMaterial;
+
+typedef struct NightDirectionalLight {
+    NightVec3 direction;
+    NightColor color;
+    float intensity;
+} NightDirectionalLight;
+
+typedef enum NightGamepadButton {
+    NIGHT_GAMEPAD_BUTTON_A = 1u << 0,
+    NIGHT_GAMEPAD_BUTTON_B = 1u << 1,
+    NIGHT_GAMEPAD_BUTTON_X = 1u << 2,
+    NIGHT_GAMEPAD_BUTTON_Y = 1u << 3,
+    NIGHT_GAMEPAD_BUTTON_LEFT_SHOULDER = 1u << 4,
+    NIGHT_GAMEPAD_BUTTON_RIGHT_SHOULDER = 1u << 5,
+    NIGHT_GAMEPAD_BUTTON_BACK = 1u << 6,
+    NIGHT_GAMEPAD_BUTTON_START = 1u << 7,
+    NIGHT_GAMEPAD_BUTTON_LEFT_STICK = 1u << 8,
+    NIGHT_GAMEPAD_BUTTON_RIGHT_STICK = 1u << 9,
+    NIGHT_GAMEPAD_BUTTON_DPAD_UP = 1u << 10,
+    NIGHT_GAMEPAD_BUTTON_DPAD_DOWN = 1u << 11,
+    NIGHT_GAMEPAD_BUTTON_DPAD_LEFT = 1u << 12,
+    NIGHT_GAMEPAD_BUTTON_DPAD_RIGHT = 1u << 13
+} NightGamepadButton;
+
+typedef enum NightGamepadAxis {
+    NIGHT_GAMEPAD_AXIS_LEFT_X = 0,
+    NIGHT_GAMEPAD_AXIS_LEFT_Y,
+    NIGHT_GAMEPAD_AXIS_RIGHT_X,
+    NIGHT_GAMEPAD_AXIS_RIGHT_Y,
+    NIGHT_GAMEPAD_AXIS_LEFT_TRIGGER,
+    NIGHT_GAMEPAD_AXIS_RIGHT_TRIGGER,
+    NIGHT_GAMEPAD_AXIS_COUNT
+} NightGamepadAxis;
+
+enum {
+    NIGHT_MAX_GAMEPADS = 4,
+    NIGHT_MAX_TOUCHES = 10
+};
+
+typedef struct NightTouchPoint {
+    int32_t id;
+    NightVec2 position;
+    bool active;
+    bool pressed;
+    bool released;
+} NightTouchPoint;
 
 typedef struct NightRect {
     float x;

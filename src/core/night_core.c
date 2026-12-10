@@ -1,4 +1,5 @@
 #include "night_internal.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,6 +7,10 @@
 #if defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
+#endif
+
+#if defined(__EMSCRIPTEN__)
+  #include <emscripten.h>
 #endif
 
 NightState g_night = {0};
@@ -28,6 +33,8 @@ static NightPlatform detect_platform(void) {
     return NIGHT_PLATFORM_WEB;
 #elif defined(__SWITCH__) || defined(__NX__)
     return NIGHT_PLATFORM_SWITCH;
+#elif defined(__linux__)
+    return NIGHT_PLATFORM_LINUX;
 #else
     return NIGHT_PLATFORM_UNKNOWN;
 #endif
@@ -40,7 +47,7 @@ static NightBackend default_backend_for_platform(NightPlatform p) {
         case NIGHT_PLATFORM_ANDROID: return NIGHT_BACKEND_VULKAN;
         case NIGHT_PLATFORM_IOS:
         case NIGHT_PLATFORM_MACOS:   return NIGHT_BACKEND_METAL;
-        case NIGHT_PLATFORM_WEB:     return NIGHT_BACKEND_WEBGL2;
+        case NIGHT_PLATFORM_WEB:     return NIGHT_BACKEND_CPU;
         case NIGHT_PLATFORM_SWITCH:  return NIGHT_BACKEND_VULKAN;
         default:                     return NIGHT_BACKEND_CPU;
     }
@@ -49,13 +56,13 @@ static NightBackend default_backend_for_platform(NightPlatform p) {
 static const NightBackendVTable* get_vt_for_backend(NightBackend b) {
     switch (b) {
         case NIGHT_BACKEND_DX11:     return night_backend_dx11_vt();
-        case NIGHT_BACKEND_DX12:     return night_backend_dx12_vt();
-        case NIGHT_BACKEND_VULKAN:   return night_backend_vulkan_vt();
+        case NIGHT_BACKEND_DX12:
+        case NIGHT_BACKEND_VULKAN:
         case NIGHT_BACKEND_OPENGL:
-        case NIGHT_BACKEND_OPENGLES: return night_backend_gl_vt();
-        case NIGHT_BACKEND_METAL:    return night_backend_metal_vt();
+        case NIGHT_BACKEND_OPENGLES:
         case NIGHT_BACKEND_WEBGL2:
-        case NIGHT_BACKEND_WEBGL1:   return night_backend_webgl_vt();
+        case NIGHT_BACKEND_WEBGL1:   return NULL;
+        case NIGHT_BACKEND_METAL:    return night_backend_metal_vt();
         case NIGHT_BACKEND_CPU:
         default:                     return night_backend_cpu_vt();
     }
@@ -64,10 +71,15 @@ static const NightBackendVTable* get_vt_for_backend(NightBackend b) {
 NIGHT_API NightConfig night_default_config(void) {
     NightConfig cfg;
     cfg.title = "NightFramework App";
+    cfg.assetsPak = NULL;
+    cfg.startupMusic = NULL;
+    cfg.startupMusicVolume = 1.0f;
+    cfg.startupMusicLoop = false;
     cfg.width = 1280;
     cfg.height = 720;
     cfg.preferred_backend = NIGHT_BACKEND_AUTO;
     cfg.system_ui_theme = NIGHT_THEME_MATERIAL_EXPRESSIVE;
+    cfg.window_style = NIGHT_WINDOW_STYLE_NATIVE;
     cfg.enable_audio = true;
     cfg.vsync = true;
     cfg.resizable = true;
@@ -87,6 +99,7 @@ NIGHT_API const char* night_platform_name(NightPlatform platform) {
         case NIGHT_PLATFORM_MACOS:   return "macOS";
         case NIGHT_PLATFORM_WEB:     return "WebAssembly";
         case NIGHT_PLATFORM_SWITCH:  return "Nintendo Switch";
+        case NIGHT_PLATFORM_LINUX:   return "Linux";
         default:                     return "Unknown";
     }
 }
@@ -116,20 +129,12 @@ NIGHT_API bool night_is_backend_supported(NightBackend backend) {
     if (backend == NIGHT_BACKEND_CPU) return true;
     switch (p) {
         case NIGHT_PLATFORM_WINDOWS:
-            return backend == NIGHT_BACKEND_DX11 || backend == NIGHT_BACKEND_DX12 ||
-                   backend == NIGHT_BACKEND_VULKAN || backend == NIGHT_BACKEND_OPENGL ||
-                   backend == NIGHT_BACKEND_OPENGLES;
-        case NIGHT_PLATFORM_XBOX:
-            return backend == NIGHT_BACKEND_DX11 || backend == NIGHT_BACKEND_DX12;
-        case NIGHT_PLATFORM_ANDROID:
-            return backend == NIGHT_BACKEND_VULKAN || backend == NIGHT_BACKEND_OPENGLES;
+            return backend == NIGHT_BACKEND_DX11;
+        case NIGHT_PLATFORM_LINUX:
+            return backend == NIGHT_BACKEND_CPU;
         case NIGHT_PLATFORM_IOS:
         case NIGHT_PLATFORM_MACOS:
-            return backend == NIGHT_BACKEND_METAL;
-        case NIGHT_PLATFORM_WEB:
-            return backend == NIGHT_BACKEND_WEBGL2 || backend == NIGHT_BACKEND_WEBGL1;
-        case NIGHT_PLATFORM_SWITCH:
-            return backend == NIGHT_BACKEND_VULKAN || backend == NIGHT_BACKEND_OPENGL;
+            return backend == NIGHT_BACKEND_METAL && night_backend_metal_vt() != NULL;
         default:
             return false;
     }
@@ -139,7 +144,7 @@ NIGHT_API bool night_set_backend(NightBackend backend) {
     if (backend == NIGHT_BACKEND_AUTO) {
         backend = default_backend_for_platform(g_night.platform);
     }
-    if (!night_is_backend_supported(backend)) {
+    if (!g_night.native_window || !night_is_backend_supported(backend)) {
         return false;
     }
     const NightBackendVTable* next_vt = get_vt_for_backend(backend);
@@ -154,8 +159,12 @@ NIGHT_API bool night_set_backend(NightBackend backend) {
         g_night.active_backend = backend;
         return true;
     }
+    if (next_vt->shutdown) {
+        next_vt->shutdown();
+    }
 
-    /* Fallback to CPU if hardware backend fails to initialize */
+    fprintf(stderr, "[NightFramework] %s initialization failed; falling back to CPU rendering.\n",
+            night_backend_name(backend));
     const NightBackendVTable* cpu_vt = night_backend_cpu_vt();
     if (cpu_vt && cpu_vt->init(g_night.native_window, g_night.width, g_night.height, g_night.config.vsync)) {
         g_night.backend_vt = cpu_vt;
@@ -167,31 +176,101 @@ NIGHT_API bool night_set_backend(NightBackend backend) {
 
 static double g_last_time = 0.0;
 
+#if defined(__EMSCRIPTEN__)
+static NightGameCallbacks g_web_callbacks;
+
+static void night_web_frame(void* user_data) {
+    NightGameCallbacks* callbacks = (NightGameCallbacks*)user_data;
+    if (!night_poll_events()) {
+        if (callbacks->on_shutdown) {
+            callbacks->on_shutdown(callbacks->user_data);
+        }
+        night_shutdown();
+        emscripten_cancel_main_loop();
+        return;
+    }
+    if (callbacks->on_update) {
+        callbacks->on_update(night_get_delta_time(), callbacks->user_data);
+    }
+    night_begin_frame();
+    if (callbacks->on_render) {
+        callbacks->on_render(callbacks->user_data);
+    }
+    night_end_frame();
+}
+#endif
+
 NIGHT_API bool night_init(const NightConfig* config) {
     if (g_night.initialized) return true;
     memset(&g_night, 0, sizeof(g_night));
 
     g_night.config = config ? *config : night_default_config();
+    if (g_night.config.window_style < NIGHT_WINDOW_STYLE_NATIVE ||
+        g_night.config.window_style > NIGHT_WINDOW_STYLE_LIQUID_GLASS) {
+        fprintf(stderr, "[NightFramework] Invalid window style: %d\n",
+                (int)g_night.config.window_style);
+        memset(&g_night, 0, sizeof(g_night));
+        return false;
+    }
     g_night.platform = detect_platform();
     g_night.width = g_night.config.width > 0 ? g_night.config.width : 1280;
     g_night.height = g_night.config.height > 0 ? g_night.config.height : 720;
     g_night.systemui_theme = g_night.config.system_ui_theme;
+    g_night.window_style = g_night.config.window_style;
+    g_night.directional_light.direction = night_vec3(-0.45f, -1.0f, -0.3f);
+    g_night.directional_light.color = night_rgba(255, 244, 224, 255);
+    g_night.directional_light.intensity = 4.0f;
 
     if (!night_platform_window_create(g_night.config.title ? g_night.config.title : "NightFramework",
                                       g_night.width, g_night.height, g_night.config.resizable)) {
         return false;
     }
 
-    night_fb_resize(g_night.width, g_night.height);
+    if (g_night.config.assetsPak && g_night.config.assetsPak[0] &&
+        !night_assets_open(g_night.config.assetsPak)) {
+        fprintf(stderr, "[NightFramework] Could not open asset pack: %s\n", g_night.config.assetsPak);
+        night_platform_window_destroy();
+        return false;
+    }
+
+    if (!night_fb_resize(g_night.width, g_night.height)) {
+        night_assets_close();
+        night_platform_window_destroy();
+        return false;
+    }
 
     NightBackend desired = g_night.config.preferred_backend;
     if (desired == NIGHT_BACKEND_AUTO) {
         desired = default_backend_for_platform(g_night.platform);
     }
+    if (!night_is_backend_supported(desired)) {
+        fprintf(stderr, "[NightFramework] %s is not available on this build; using CPU rendering.\n",
+                night_backend_name(desired));
+        desired = NIGHT_BACKEND_CPU;
+    }
     night_set_backend(desired);
+    if (!g_night.backend_vt) {
+        if (g_night.backend_vt && g_night.backend_vt->shutdown) {
+            g_night.backend_vt->shutdown();
+        }
+        night_assets_close();
+        night_platform_window_destroy();
+        free(g_night.framebuffer);
+        free(g_night.overlay_framebuffer);
+        free(g_night.depthbuffer);
+        free(g_night.window_scratch);
+        free(g_night.pbr_vertices);
+        memset(&g_night, 0, sizeof(g_night));
+        return false;
+    }
 
     if (g_night.config.enable_audio) {
         night_audio_init(44100);
+        if (g_night.config.startupMusic && g_night.config.startupMusic[0]) {
+            night_audio_music_play(g_night.config.startupMusic,
+                                   g_night.config.startupMusicVolume,
+                                   g_night.config.startupMusicLoop);
+        }
     }
 
     g_last_time = night_platform_get_time_sec();
@@ -205,18 +284,33 @@ NIGHT_API void night_shutdown(void) {
     if (g_night.config.enable_audio) {
         night_audio_shutdown();
     }
+    night_assets_close();
     if (g_night.backend_vt && g_night.backend_vt->shutdown) {
         g_night.backend_vt->shutdown();
     }
     night_platform_window_destroy();
     free(g_night.framebuffer);
+    free(g_night.overlay_framebuffer);
     free(g_night.depthbuffer);
+    free(g_night.window_scratch);
+    free(g_night.pbr_vertices);
     memset(&g_night, 0, sizeof(g_night));
 }
 
 NIGHT_API bool night_poll_events(void) {
+#if !defined(__EMSCRIPTEN__)
     memcpy(g_night.keys_prev, g_night.keys_down, sizeof(g_night.keys_down));
     memcpy(g_night.mouse_prev, g_night.mouse_down, sizeof(g_night.mouse_down));
+    for (int32_t i = 0; i < NIGHT_MAX_GAMEPADS; ++i) {
+        g_night.gamepads[i].buttons_previous = g_night.gamepads[i].buttons;
+    }
+#endif
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+#if !defined(__EMSCRIPTEN__)
+        g_night.touches[i].pressed = false;
+        g_night.touches[i].released = false;
+#endif
+    }
 
     if (!night_platform_window_poll()) {
         g_night.should_close = true;
@@ -265,8 +359,167 @@ NIGHT_API bool night_mouse_clicked(int32_t button) {
     return g_night.mouse_down[button] && !g_night.mouse_prev[button];
 }
 
+NIGHT_API bool night_gamepad_connected(int32_t gamepad) {
+    return gamepad >= 0 && gamepad < NIGHT_MAX_GAMEPADS &&
+           g_night.gamepads[gamepad].connected;
+}
+
+NIGHT_API bool night_gamepad_button_down(int32_t gamepad, NightGamepadButton button) {
+    uint32_t mask = (uint32_t)button;
+    if (!night_gamepad_connected(gamepad) || mask == 0 ||
+        (mask & (mask - 1)) != 0 || mask >= (1u << 14)) {
+        return false;
+    }
+    return (g_night.gamepads[gamepad].buttons & mask) != 0;
+}
+
+NIGHT_API bool night_gamepad_button_pressed(int32_t gamepad, NightGamepadButton button) {
+    uint32_t mask = (uint32_t)button;
+    if (!night_gamepad_connected(gamepad) || mask == 0 ||
+        (mask & (mask - 1)) != 0 || mask >= (1u << 14)) {
+        return false;
+    }
+    const NightGamepadState* state = &g_night.gamepads[gamepad];
+    return (state->buttons & mask) != 0 &&
+           (state->buttons_previous & mask) == 0;
+}
+
+NIGHT_API float night_gamepad_axis(int32_t gamepad, NightGamepadAxis axis) {
+    if (!night_gamepad_connected(gamepad) || axis < 0 ||
+        axis >= NIGHT_GAMEPAD_AXIS_COUNT) {
+        return 0.0f;
+    }
+    return g_night.gamepads[gamepad].axes[axis];
+}
+
+NIGHT_API bool night_vibrate(float duration_sec, float intensity) {
+    if (!g_night.initialized || !isfinite(duration_sec) || !isfinite(intensity) ||
+        duration_sec <= 0.0f || duration_sec > 10.0f ||
+        intensity <= 0.0f || intensity > 1.0f) {
+        return false;
+    }
+    return night_platform_vibrate(duration_sec, intensity);
+}
+
+NIGHT_API bool night_gamepad_rumble(int32_t gamepad, float low_frequency,
+                                    float high_frequency, float duration_sec) {
+    if (!night_gamepad_connected(gamepad) ||
+        !isfinite(low_frequency) || !isfinite(high_frequency) ||
+        !isfinite(duration_sec) ||
+        low_frequency < 0.0f || low_frequency > 1.0f ||
+        high_frequency < 0.0f || high_frequency > 1.0f ||
+        duration_sec < 0.0f || duration_sec > 10.0f ||
+        (duration_sec == 0.0f &&
+         (low_frequency != 0.0f || high_frequency != 0.0f))) {
+        return false;
+    }
+    return night_platform_gamepad_rumble(
+        gamepad, low_frequency, high_frequency, duration_sec);
+}
+
+NIGHT_API size_t night_touch_count(void) {
+    size_t count = 0;
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        if (g_night.touches[i].active) ++count;
+    }
+    return count;
+}
+
+NIGHT_API bool night_touch_get(size_t index, NightTouchPoint* out_point) {
+    if (!out_point) return false;
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        if (!g_night.touches[i].active) continue;
+        if (index-- == 0) {
+            *out_point = g_night.touches[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static NightTouchPoint* find_touch(int32_t id) {
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        if (g_night.touches[i].active && g_night.touches[i].id == id) {
+            return &g_night.touches[i];
+        }
+    }
+    return NULL;
+}
+
+NIGHT_API bool night_touch_down(int32_t id) {
+    NightTouchPoint* touch = find_touch(id);
+    return touch && touch->active;
+}
+
+NIGHT_API bool night_touch_pressed(int32_t id) {
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        if (g_night.touches[i].id == id && g_night.touches[i].pressed) return true;
+    }
+    return false;
+}
+
+NIGHT_API bool night_touch_released(int32_t id) {
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        if (g_night.touches[i].id == id && g_night.touches[i].released) return true;
+    }
+    return false;
+}
+
+void night_platform_apply_gamepad(int32_t gamepad, bool connected,
+                                  uint32_t buttons, const float* axes) {
+    if (gamepad < 0 || gamepad >= NIGHT_MAX_GAMEPADS) return;
+    NightGamepadState* state = &g_night.gamepads[gamepad];
+    state->connected = connected;
+    state->buttons = connected ? buttons & ((1u << 14) - 1u) : 0;
+    for (int32_t axis = 0; axis < NIGHT_GAMEPAD_AXIS_COUNT; ++axis) {
+        float value = connected && axes ? axes[axis] : 0.0f;
+        if (!isfinite(value)) value = 0.0f;
+        float minimum = axis >= NIGHT_GAMEPAD_AXIS_LEFT_TRIGGER ? 0.0f : -1.0f;
+        if (value < minimum) value = minimum;
+        if (value > 1.0f) value = 1.0f;
+        state->axes[axis] = value;
+    }
+}
+
+void night_platform_apply_touch(int32_t id, float x, float y, bool down) {
+    if (!isfinite(x) || !isfinite(y)) return;
+    NightTouchPoint* touch = find_touch(id);
+    if (down) {
+        if (!touch) {
+            for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+                if (!g_night.touches[i].active) {
+                    touch = &g_night.touches[i];
+                    memset(touch, 0, sizeof(*touch));
+                    touch->id = id;
+                    break;
+                }
+            }
+        }
+        if (!touch) return;
+        if (!touch->active) touch->pressed = true;
+        touch->active = true;
+        touch->position.x = x;
+        touch->position.y = y;
+        return;
+    }
+    if (touch) {
+        touch->active = false;
+        touch->released = true;
+        touch->position.x = x;
+        touch->position.y = y;
+    }
+}
+
 NIGHT_API int night_run_game(const NightConfig* config, const NightGameCallbacks* callbacks) {
     if (!night_init(config)) return -1;
+#if defined(__EMSCRIPTEN__)
+    g_web_callbacks = callbacks ? *callbacks : (NightGameCallbacks){0};
+    if (g_web_callbacks.on_init) {
+        g_web_callbacks.on_init(g_web_callbacks.user_data);
+    }
+    emscripten_set_main_loop_arg(night_web_frame, &g_web_callbacks, 0, 1);
+    return 0;
+#else
     if (callbacks && callbacks->on_init) {
         callbacks->on_init(callbacks->user_data);
     }
@@ -285,6 +538,7 @@ NIGHT_API int night_run_game(const NightConfig* config, const NightGameCallbacks
     }
     night_shutdown();
     return 0;
+#endif
 }
 
 typedef bool (*NightGameEntryFn)(NightGameCallbacks* out_callbacks);

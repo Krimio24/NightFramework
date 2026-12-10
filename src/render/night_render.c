@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
 
 static inline uint32_t pack_rgba(NightColor c) {
     return ((uint32_t)c.a << 24) | ((uint32_t)c.b << 16) | ((uint32_t)c.g << 8) | (uint32_t)c.r;
@@ -10,7 +11,8 @@ static inline uint32_t pack_rgba(NightColor c) {
 
 static inline void blend_pixel(int32_t x, int32_t y, NightColor c) {
     if (x < 0 || y < 0 || x >= g_night.fb_width || y >= g_night.fb_height || c.a == 0) return;
-    uint32_t* dst = &g_night.framebuffer[y * g_night.fb_width + x];
+    uint32_t* target = g_night.draw_target ? g_night.draw_target : g_night.framebuffer;
+    uint32_t* dst = &target[y * g_night.fb_width + x];
     if (c.a == 255) {
         *dst = pack_rgba(c);
         return;
@@ -19,33 +21,124 @@ static inline void blend_pixel(int32_t x, int32_t y, NightColor c) {
     uint32_t dr = d & 0xFF;
     uint32_t dg = (d >> 8) & 0xFF;
     uint32_t db = (d >> 16) & 0xFF;
+    uint32_t da = (d >> 24) & 0xFF;
     uint32_t a = c.a;
     uint32_t inv = 255 - a;
-    uint32_t r = (c.r * a + dr * inv) / 255;
-    uint32_t g = (c.g * a + dg * inv) / 255;
-    uint32_t b = (c.b * a + db * inv) / 255;
-    *dst = (0xFFu << 24) | (b << 16) | (g << 8) | r;
+    uint32_t out_a = a + (da * inv + 127) / 255;
+    if (out_a == 0) {
+        *dst = 0;
+        return;
+    }
+    uint32_t r = (c.r * a + (dr * da * inv + 127) / 255 + out_a / 2) / out_a;
+    uint32_t g = (c.g * a + (dg * da * inv + 127) / 255 + out_a / 2) / out_a;
+    uint32_t b = (c.b * a + (db * da * inv + 127) / 255 + out_a / 2) / out_a;
+    *dst = (out_a << 24) | (b << 16) | (g << 8) | r;
 }
 
-void night_fb_resize(int32_t w, int32_t h) {
-    if (w <= 0 || h <= 0) return;
-    if (w == g_night.fb_width && h == g_night.fb_height && g_night.framebuffer) return;
-    free(g_night.framebuffer);
-    free(g_night.depthbuffer);
+void night_fb_blit_rgba(const uint32_t* pixels, int32_t width, int32_t height,
+                        int32_t x, int32_t y) {
+    if (!pixels || width <= 0 || height <= 0 || !g_night.framebuffer) return;
+    int64_t start_x = x < 0 ? -(int64_t)x : 0;
+    int64_t start_y = y < 0 ? -(int64_t)y : 0;
+    int64_t end_x = width;
+    int64_t end_y = height;
+    if ((int64_t)x + end_x > g_night.fb_width) end_x = (int64_t)g_night.fb_width - x;
+    if ((int64_t)y + end_y > g_night.fb_height) end_y = (int64_t)g_night.fb_height - y;
+    if (start_x >= end_x || start_y >= end_y) return;
+
+    for (int64_t sy = start_y; sy < end_y; ++sy) {
+        for (int64_t sx = start_x; sx < end_x; ++sx) {
+            uint32_t pixel = pixels[(size_t)sy * (size_t)width + (size_t)sx];
+            NightColor color = {
+                (uint8_t)(pixel & 0xFFu),
+                (uint8_t)((pixel >> 8) & 0xFFu),
+                (uint8_t)((pixel >> 16) & 0xFFu),
+                (uint8_t)((pixel >> 24) & 0xFFu)
+            };
+            blend_pixel((int32_t)((int64_t)x + sx), (int32_t)((int64_t)y + sy), color);
+        }
+    }
+}
+
+bool night_fb_resize(int32_t w, int32_t h) {
+    if (w <= 0 || h <= 0) return false;
+    if (w == g_night.fb_width && h == g_night.fb_height &&
+        g_night.framebuffer && g_night.depthbuffer) return true;
+    if ((size_t)w > SIZE_MAX / (size_t)h) return false;
     size_t count = (size_t)w * (size_t)h;
-    g_night.framebuffer = (uint32_t*)calloc(count, sizeof(uint32_t));
-    g_night.depthbuffer = (float*)malloc(count * sizeof(float));
+    if (count > SIZE_MAX / sizeof(uint32_t) || count > SIZE_MAX / sizeof(float)) return false;
+    uint32_t* framebuffer = (uint32_t*)calloc(count, sizeof(uint32_t));
+    uint32_t* overlay = (uint32_t*)calloc(count, sizeof(uint32_t));
+    float* depthbuffer = (float*)malloc(count * sizeof(float));
+    if (!framebuffer || !overlay || !depthbuffer) {
+        free(framebuffer);
+        free(overlay);
+        free(depthbuffer);
+        return false;
+    }
+    if (g_night.window_style != NIGHT_WINDOW_STYLE_NATIVE &&
+        !night_window_reserve_scratch(w, h)) {
+        free(framebuffer);
+        free(overlay);
+        free(depthbuffer);
+        return false;
+    }
+    free(g_night.framebuffer);
+    free(g_night.overlay_framebuffer);
+    free(g_night.depthbuffer);
+    g_night.framebuffer = framebuffer;
+    g_night.overlay_framebuffer = overlay;
+    g_night.draw_target = framebuffer;
+    g_night.depthbuffer = depthbuffer;
     g_night.fb_width = w;
     g_night.fb_height = h;
+    return true;
+}
+
+uint32_t* night_fb_set_draw_target(uint32_t* target) {
+    uint32_t* previous = g_night.draw_target ? g_night.draw_target : g_night.framebuffer;
+    g_night.draw_target = target ? target : g_night.framebuffer;
+    return previous;
+}
+
+void night_fb_composite_overlay(void) {
+    if (!g_night.framebuffer || !g_night.overlay_framebuffer) return;
+    size_t pixel_count = (size_t)g_night.fb_width * (size_t)g_night.fb_height;
+    for (size_t i = 0; i < pixel_count; ++i) {
+        uint32_t source = g_night.overlay_framebuffer[i];
+        uint32_t alpha = source >> 24;
+        if (alpha == 0) continue;
+        uint32_t destination = g_night.framebuffer[i];
+        uint32_t inverse_alpha = 255 - alpha;
+        uint32_t destination_alpha = destination >> 24;
+        uint32_t out_alpha = alpha + (destination_alpha * inverse_alpha + 127) / 255;
+        uint32_t red = (source & 0xFF) * alpha +
+                       ((destination & 0xFF) * destination_alpha * inverse_alpha + 127) / 255;
+        uint32_t green = ((source >> 8) & 0xFF) * alpha +
+                         (((destination >> 8) & 0xFF) * destination_alpha * inverse_alpha + 127) / 255;
+        uint32_t blue = ((source >> 16) & 0xFF) * alpha +
+                        (((destination >> 16) & 0xFF) * destination_alpha * inverse_alpha + 127) / 255;
+        if (out_alpha) {
+            red = (red + out_alpha / 2) / out_alpha;
+            green = (green + out_alpha / 2) / out_alpha;
+            blue = (blue + out_alpha / 2) / out_alpha;
+        }
+        g_night.framebuffer[i] = (out_alpha << 24) | (blue << 16) | (green << 8) | red;
+        g_night.overlay_framebuffer[i] = 0;
+    }
+    g_night.draw_target = g_night.framebuffer;
 }
 
 void night_fb_clear(NightColor c) {
-    if (!g_night.framebuffer) return;
+    uint32_t* target = g_night.draw_target ? g_night.draw_target : g_night.framebuffer;
+    if (!target) return;
     uint32_t packed = pack_rgba(c);
     size_t count = (size_t)g_night.fb_width * (size_t)g_night.fb_height;
     for (size_t i = 0; i < count; ++i) {
-        g_night.framebuffer[i] = packed;
-        g_night.depthbuffer[i] = 1.0e9f;
+        target[i] = packed;
+        if (target == g_night.framebuffer && g_night.depthbuffer) {
+            g_night.depthbuffer[i] = 1.0e9f;
+        }
     }
 }
 
@@ -235,14 +328,37 @@ float night_fb_measure_text(const char* text, float scale) {
 }
 
 NIGHT_API void night_begin_frame(void) {
+    g_night.draw_target = g_night.framebuffer;
     night_fb_clear(night_rgba(14, 16, 26, 255));
+    if (g_night.overlay_framebuffer) {
+        memset(g_night.overlay_framebuffer, 0,
+               (size_t)g_night.fb_width * (size_t)g_night.fb_height * sizeof(uint32_t));
+    }
+    g_night.pbr_vertex_count = 0;
 }
 
 NIGHT_API void night_end_frame(void) {
-    /* Layer 3: SystemUI always renders on top of App (Layer 1) and UI (Layer 2) */
     night_systemui_update_and_draw(g_night.delta_time);
+    if (g_night.active_backend == NIGHT_BACKEND_DX11 &&
+        g_night.window_style == NIGHT_WINDOW_STYLE_NATIVE) {
+        g_night.draw_target = g_night.framebuffer;
+    } else {
+        night_fb_composite_overlay();
+        night_window_update_and_draw();
+    }
 
     if (g_night.backend_vt && g_night.backend_vt->present) {
         g_night.backend_vt->present(g_night.framebuffer, g_night.fb_width, g_night.fb_height);
     }
+#if defined(__EMSCRIPTEN__)
+    memcpy(g_night.keys_prev, g_night.keys_down, sizeof(g_night.keys_down));
+    memcpy(g_night.mouse_prev, g_night.mouse_down, sizeof(g_night.mouse_down));
+    for (int32_t i = 0; i < NIGHT_MAX_GAMEPADS; ++i) {
+        g_night.gamepads[i].buttons_previous = g_night.gamepads[i].buttons;
+    }
+    for (size_t i = 0; i < NIGHT_MAX_TOUCHES; ++i) {
+        g_night.touches[i].pressed = false;
+        g_night.touches[i].released = false;
+    }
+#endif
 }

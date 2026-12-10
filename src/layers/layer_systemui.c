@@ -1,4 +1,5 @@
 #include "night_internal.h"
+#include <stdio.h>
 #include <string.h>
 
 typedef struct ThemePalette {
@@ -21,14 +22,6 @@ static ThemePalette get_palette(NightSystemUITheme theme) {
             p.text    = night_rgba(245, 240, 255, 255);
             p.subtext = night_rgba(200, 190, 225, 255);
             p.radius  = 18.0f;
-            break;
-        case NIGHT_THEME_WINUI3:
-            p.surface = night_rgba(32, 32, 34, 242);
-            p.border  = night_rgba(90, 95, 105, 220);
-            p.accent  = night_rgba(96, 205, 255, 255);
-            p.text    = night_rgba(255, 255, 255, 255);
-            p.subtext = night_rgba(195, 200, 210, 255);
-            p.radius  = 8.0f;
             break;
         case NIGHT_THEME_LIQUID_GLASS:
             p.surface = night_rgba(235, 244, 255, 165);
@@ -62,7 +55,6 @@ NIGHT_API const char* night_systemui_theme_name(NightSystemUITheme theme) {
     switch (theme) {
         case NIGHT_THEME_MATERIAL_YOU:        return "Material You";
         case NIGHT_THEME_MATERIAL_EXPRESSIVE: return "Material Expressive";
-        case NIGHT_THEME_WINUI3:              return "WinUI 3";
         case NIGHT_THEME_LIQUID_GLASS:        return "LiquidGlass";
         default:                              return "Custom";
     }
@@ -73,6 +65,12 @@ NIGHT_API void night_systemui_toast(const char* title, const char* message, floa
     snprintf(g_night.toast_msg, sizeof(g_night.toast_msg), "%s", message ? message : "");
     g_night.toast_duration = duration_sec > 0.2f ? duration_sec : 3.0f;
     g_night.toast_timer = g_night.toast_duration;
+    g_night.snackbar_active = false;
+}
+
+NIGHT_API void night_systemui_snackbar(const char* title, const char* message, float duration_sec) {
+    night_systemui_toast(title, message, duration_sec);
+    g_night.snackbar_active = true;
 }
 
 NIGHT_API void night_systemui_dialog(const char* title, const char* body, const char* confirm_label) {
@@ -91,15 +89,23 @@ NIGHT_API void night_systemui_dismiss_dialog(void) {
 }
 
 void night_systemui_update_and_draw(float dt) {
+    uint32_t* previous_target = night_fb_set_draw_target(g_night.overlay_framebuffer);
     ThemePalette pal = get_palette(g_night.systemui_theme);
 
     if (g_night.toast_timer > 0.0f) {
         g_night.toast_timer -= dt;
-        float tw = 380.0f;
+        float tw = g_night.snackbar_active ? 500.0f : 380.0f;
         float th = 68.0f;
-        float tx = (float)g_night.fb_width - tw - 20.0f;
-        float ty = 20.0f;
-        night_fb_fill_rounded_rect(tx, ty, tw, th, pal.radius, pal.surface);
+        if (tw > (float)g_night.fb_width - 24.0f) tw = (float)g_night.fb_width - 24.0f;
+        float tx = g_night.snackbar_active
+            ? ((float)g_night.fb_width - tw) * 0.5f
+            : (float)g_night.fb_width - tw - 20.0f;
+        float ty = g_night.snackbar_active
+            ? (float)g_night.fb_height - th - 20.0f
+            : 20.0f;
+        night_fb_fill_rounded_rect(tx, ty, tw, th, pal.radius, pal.border);
+        night_fb_fill_rounded_rect(tx + 1.0f, ty + 1.0f, tw - 2.0f, th - 2.0f,
+                                   pal.radius - 1.0f, pal.surface);
         night_fb_fill_rect(tx + 12.0f, ty + 14.0f, 4.0f, th - 28.0f, pal.accent);
         night_fb_draw_text(tx + 24.0f, ty + 14.0f, g_night.toast_title, 2.0f, pal.text);
         night_fb_draw_text(tx + 24.0f, ty + 38.0f, g_night.toast_msg, 1.0f, pal.subtext);
@@ -120,4 +126,5 @@ void night_systemui_update_and_draw(float dt) {
             g_night.dialog_active = false;
         }
     }
+    night_fb_set_draw_target(previous_target);
 }

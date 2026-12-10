@@ -39,6 +39,12 @@ NIGHT_API void night_audio_update(float dt);
 /* 3D Spatial Listener */
 NIGHT_API void night_audio_set_listener(NightVec3 position, NightVec3 forward, NightVec3 up);
 NIGHT_API void night_audio_set_master_volume(float volume);
+NIGHT_API bool night_audio_music_play(const char* asset_path, float volume, bool loop);
+NIGHT_API void night_audio_music_stop(void);
+NIGHT_API void night_audio_music_pause(void);
+NIGHT_API void night_audio_music_resume(void);
+NIGHT_API bool night_audio_music_is_playing(void);
+NIGHT_API void night_audio_music_set_volume(float volume);
 
 /* Event-based Audio */
 NIGHT_API NightAudioEventId night_audio_register_event(const NightAudioEventDesc* desc);
