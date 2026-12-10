@@ -64,6 +64,9 @@ public:
     static bool playMusic(const char* assetPath, float volume = 1.0f, bool loop = false) {
         return night_audio_music_play(assetPath, volume, loop);
     }
+    static bool playMusic(const NightAudioMusicDesc& sound) {
+        return night_audio_music_play_desc(&sound);
+    }
     static void stopMusic() { night_audio_music_stop(); }
     static void pauseMusic() { night_audio_music_pause(); }
     static void resumeMusic() { night_audio_music_resume(); }

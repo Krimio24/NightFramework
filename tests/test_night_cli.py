@@ -74,6 +74,7 @@ class NightCliTests(unittest.TestCase):
         self.assertIn('src="game.js"', (output / "App.html").read_text())
         self.assertEqual(len(bridge_sources), 1)
         self.assertIn("night_audio_platform_play_ogg", bridge_sources[0])
+        self.assertIn("(void)music_haptics;", bridge_sources[0])
         self.assertIn("night_web_gamepad_rumble", bridge_sources[0])
         self.assertIn("navigator.vibrate", bridge_sources[0])
         self.assertIn("resumePendingAudio", bridge_sources[0])
@@ -161,7 +162,14 @@ class NightCliTests(unittest.TestCase):
             self.assertTrue((destination / "scenes" / "MainScene.java").is_file())
             scene_source = (destination / "scenes" / "MainScene.java").read_text()
             self.assertIn("NightGame", scene_source)
-            self.assertIn("NightInput.vibrate", scene_source)
+            self.assertIn("NightMusicHaptics", scene_source)
+            self.assertIn("music.start()", scene_source)
+            self.assertNotIn("NightInput.vibrate", scene_source)
+            haptics_source = (
+                framework / "platforms" / "android" / "src" / "main" /
+                "java" / "night" / "android" / "NightMusicHaptics.java"
+            ).read_text()
+            self.assertIn("HapticGenerator", haptics_source)
 
     def test_new_ios_project_uses_swift_host_and_scene(self):
         with tempfile.TemporaryDirectory() as temporary:

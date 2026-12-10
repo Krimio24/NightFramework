@@ -108,6 +108,7 @@ typedef struct NightConfig {
     const char* startupMusic;
     float startupMusicVolume;
     bool startupMusicLoop;
+    bool startupMusicHaptics;
     int32_t width;
     int32_t height;
     NightBackend preferred_backend;

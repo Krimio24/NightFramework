@@ -1375,7 +1375,9 @@ EMSCRIPTEN_KEEPALIVE int night_web_gamepad_rumble(int gamepad, float low,
 EMSCRIPTEN_KEEPALIVE bool night_audio_platform_play_ogg(const uint8_t* data,
                                                          size_t size,
                                                          float volume,
-                                                         bool loop) {
+                                                         bool loop,
+                                                         bool music_haptics) {
+    (void)music_haptics;
     return night_js_audio_play_impl(data, size, volume, loop ? 1 : 0) != 0;
 }
 

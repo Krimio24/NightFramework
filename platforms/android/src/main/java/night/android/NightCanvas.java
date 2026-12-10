@@ -49,6 +49,14 @@ public final class NightCanvas {
         canvas.drawRect(x, y, x + width, y + height, paint);
     }
 
+    public void drawRoundRect(float x, float y, float width, float height,
+                              float radius, int color) {
+        paint.setColor(color);
+        paint.setStyle(Paint.Style.FILL);
+        canvas.drawRoundRect(new RectF(x, y, x + width, y + height),
+                             radius, radius, paint);
+    }
+
     public void drawCircle(float x, float y, float radius, int color) {
         paint.setColor(color);
         paint.setStyle(Paint.Style.FILL);

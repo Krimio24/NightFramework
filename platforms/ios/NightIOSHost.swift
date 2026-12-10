@@ -85,6 +85,8 @@ public final class NightIOSHostController: UIViewController {
         config.width = Int32(view.bounds.width * scale)
         config.height = Int32(view.bounds.height * scale)
         config.title = nil
+        config.system_ui_theme = NIGHT_THEME_LIQUID_GLASS
+        config.window_style = NIGHT_WINDOW_STYLE_LIQUID_GLASS
         if let path = Bundle.main.path(forResource: "assets", ofType: "pak") {
             assetPackPath = strdup(path)
         }

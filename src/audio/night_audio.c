@@ -88,23 +88,33 @@ NIGHT_API void night_audio_set_master_volume(float volume) {
     g_master_volume = clamp_float(volume, 0.0f, 1.0f);
 }
 
-NIGHT_API bool night_audio_music_play(const char* asset_path, float volume, bool loop) {
+NIGHT_API bool night_audio_music_play_desc(const NightAudioMusicDesc* sound) {
     const uint8_t* data = NULL;
     size_t size = 0;
-    if (!g_sample_rate || !asset_path || !asset_path[0] || !isfinite(volume) ||
-        !night_asset_read(asset_path, &data, &size)) {
+    if (!g_sample_rate || !sound || !sound->assetPath || !sound->assetPath[0] ||
+        !isfinite(sound->volume) ||
+        !night_asset_read(sound->assetPath, &data, &size)) {
         fprintf(stderr, "[NightFramework] Could not load music asset '%s'.\n",
-                asset_path ? asset_path : "(null)");
+                sound && sound->assetPath ? sound->assetPath : "(null)");
         return false;
     }
 
-    g_music_volume = clamp_float(volume, 0.0f, 1.0f);
-    if (!night_audio_platform_play_ogg(data, size, g_music_volume, loop)) {
+    g_music_volume = clamp_float(sound->volume, 0.0f, 1.0f);
+    if (!night_audio_platform_play_ogg(data, size, g_music_volume, sound->loop,
+                                       sound->musicHaptics)) {
         fprintf(stderr, "[NightFramework] Platform OGG playback is unavailable or failed for '%s'.\n",
-                asset_path);
+                sound->assetPath);
         return false;
     }
     return true;
+}
+
+NIGHT_API bool night_audio_music_play(const char* asset_path, float volume, bool loop) {
+    NightAudioMusicDesc sound = {0};
+    sound.assetPath = asset_path;
+    sound.volume = volume;
+    sound.loop = loop;
+    return night_audio_music_play_desc(&sound);
 }
 
 NIGHT_API void night_audio_music_stop(void) {
@@ -132,13 +142,15 @@ NIGHT_API void night_audio_music_set_volume(float volume) {
     night_audio_platform_set_volume(g_music_volume);
 }
 
-#if (!defined(_WIN32) || !defined(_MSC_VER)) && !defined(__EMSCRIPTEN__)
+#if (!defined(_WIN32) || !defined(_MSC_VER)) && \
+    !defined(__EMSCRIPTEN__) && !defined(__APPLE__)
 bool night_audio_platform_play_ogg(const uint8_t* data, size_t size,
-                                   float volume, bool loop) {
+                                   float volume, bool loop, bool music_haptics) {
     (void)data;
     (void)size;
     (void)volume;
     (void)loop;
+    (void)music_haptics;
     return false;
 }
 

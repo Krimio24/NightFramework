@@ -55,6 +55,7 @@ public final class NightActivity extends Activity implements
     protected void onResume() {
         super.onResume();
         if (view != null) {
+            game.onStart();
             running = true;
             previousFrameNanos = 0L;
             Choreographer.getInstance().postFrameCallback(this);
@@ -65,6 +66,7 @@ public final class NightActivity extends Activity implements
     protected void onPause() {
         running = false;
         Choreographer.getInstance().removeFrameCallback(this);
+        if (game != null) game.onStop();
         super.onPause();
     }
 
@@ -111,6 +113,10 @@ public final class NightActivity extends Activity implements
 
     @Override
     protected void onDestroy() {
+        if (game != null) {
+            game.onStop();
+            game.onDestroy();
+        }
         if (inputManager != null) {
             inputManager.unregisterInputDeviceListener(this);
             inputManager = null;

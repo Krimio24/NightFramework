@@ -29,7 +29,9 @@ void report_error(const char* operation, const char* message) {
 }
 
 extern "C" bool night_audio_platform_play_ogg(const uint8_t* data, size_t size,
-                                               float volume, bool loop) {
+                                               float volume, bool loop,
+                                               bool music_haptics) {
+    (void)music_haptics;
     if (!data || size == 0 || size > (std::numeric_limits<uint32_t>::max)()) {
         report_error("playback", "invalid OGG data size.");
         return false;

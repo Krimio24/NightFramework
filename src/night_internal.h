@@ -118,7 +118,7 @@ void night_fb_composite_overlay(void);
 bool night_assets_open(const char* path);
 void night_assets_close(void);
 bool night_audio_platform_play_ogg(const uint8_t* data, size_t size,
-                                   float volume, bool loop);
+                                   float volume, bool loop, bool music_haptics);
 void night_audio_platform_stop(void);
 void night_audio_platform_pause(void);
 void night_audio_platform_resume(void);

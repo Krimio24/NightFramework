@@ -75,6 +75,7 @@ NIGHT_API NightConfig night_default_config(void) {
     cfg.startupMusic = NULL;
     cfg.startupMusicVolume = 1.0f;
     cfg.startupMusicLoop = false;
+    cfg.startupMusicHaptics = false;
     cfg.width = 1280;
     cfg.height = 720;
     cfg.preferred_backend = NIGHT_BACKEND_AUTO;
@@ -267,9 +268,12 @@ NIGHT_API bool night_init(const NightConfig* config) {
     if (g_night.config.enable_audio) {
         night_audio_init(44100);
         if (g_night.config.startupMusic && g_night.config.startupMusic[0]) {
-            night_audio_music_play(g_night.config.startupMusic,
-                                   g_night.config.startupMusicVolume,
-                                   g_night.config.startupMusicLoop);
+            NightAudioMusicDesc music = {0};
+            music.assetPath = g_night.config.startupMusic;
+            music.volume = g_night.config.startupMusicVolume;
+            music.loop = g_night.config.startupMusicLoop;
+            music.musicHaptics = g_night.config.startupMusicHaptics;
+            night_audio_music_play_desc(&music);
         }
     }
 

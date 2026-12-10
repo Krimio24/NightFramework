@@ -31,6 +31,13 @@ typedef struct NightAudioEventDesc {
     float max_distance;
 } NightAudioEventDesc;
 
+typedef struct NightAudioMusicDesc {
+    const char* assetPath;
+    float volume;
+    bool loop;
+    bool musicHaptics; /* iOS: derive Core Haptics cues from the OGG envelope. */
+} NightAudioMusicDesc;
+
 /* Lifecycle (called automatically by night_init / night_shutdown if enable_audio=true) */
 NIGHT_API bool night_audio_init(uint32_t sample_rate);
 NIGHT_API void night_audio_shutdown(void);
@@ -39,6 +46,7 @@ NIGHT_API void night_audio_update(float dt);
 /* 3D Spatial Listener */
 NIGHT_API void night_audio_set_listener(NightVec3 position, NightVec3 forward, NightVec3 up);
 NIGHT_API void night_audio_set_master_volume(float volume);
+NIGHT_API bool night_audio_music_play_desc(const NightAudioMusicDesc* sound);
 NIGHT_API bool night_audio_music_play(const char* asset_path, float volume, bool loop);
 NIGHT_API void night_audio_music_stop(void);
 NIGHT_API void night_audio_music_pause(void);

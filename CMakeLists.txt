@@ -39,10 +39,12 @@ if(WIN32)
 elseif(APPLE)
     enable_language(OBJC)
     target_sources(nightframework PRIVATE
+        src/audio/night_audio_apple.m
         src/core/night_window_apple.m
         src/render/night_backend_metal.m
     )
     set_source_files_properties(
+        src/audio/night_audio_apple.m
         src/core/night_window_apple.m
         src/render/night_backend_metal.m
         PROPERTIES COMPILE_FLAGS "-fobjc-arc"
@@ -51,14 +53,21 @@ elseif(APPLE)
     find_library(NIGHT_QUARTZCORE_FRAMEWORK QuartzCore REQUIRED)
     find_library(NIGHT_GAMECONTROLLER_FRAMEWORK GameController REQUIRED)
     if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_sources(nightframework PRIVATE third_party/stb_vorbis.c)
+        target_include_directories(nightframework PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
         find_library(NIGHT_UIKIT_FRAMEWORK UIKit REQUIRED)
         find_library(NIGHT_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
+        find_library(NIGHT_AVFAUDIO_FRAMEWORK AVFAudio REQUIRED)
+        find_library(NIGHT_COREHAPTICS_FRAMEWORK CoreHaptics REQUIRED)
         target_link_libraries(nightframework PUBLIC
             ${NIGHT_METAL_FRAMEWORK}
             ${NIGHT_QUARTZCORE_FRAMEWORK}
             ${NIGHT_GAMECONTROLLER_FRAMEWORK}
             ${NIGHT_UIKIT_FRAMEWORK}
             ${NIGHT_AUDIOTOOLBOX_FRAMEWORK}
+            ${NIGHT_AVFAUDIO_FRAMEWORK}
+            ${NIGHT_COREHAPTICS_FRAMEWORK}
         )
     else()
         find_library(NIGHT_COCOA_FRAMEWORK Cocoa REQUIRED)

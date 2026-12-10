@@ -42,9 +42,10 @@ by the framework through Reflaxe/C++.
 - iOS has a UIKit/Metal host and a Swift game entry point with an Objective-C
   bridge. Build/signing requires Xcode on macOS; the CLI builds an unsigned app.
 - Xbox and Switch backends are not implemented.
-- Night Audio provides its software event mixer plus Windows system OGG
-  playback and browser OGG playback. Bundled Vorbis decoding and native
-  playback for Android, macOS, iOS, and Linux are still pending.
+- Night Audio provides its software event mixer plus Windows and browser OGG
+  playback. iOS decodes bundled OGG with stb_vorbis and can generate optional
+  Core Haptics cues from the track's amplitude envelope. Native music playback
+  for Android, macOS, and Linux is still pending.
 
 ## Build on Windows
 
@@ -171,13 +172,20 @@ The C ABI is kept unmangled for C++ callers. Change the canvas style at runtime
 with `night_window_set_style(NIGHT_WINDOW_STYLE_LIQUID_GLASS)` or
 `night::Framework::setWindowStyle(...)`.
 
-For Windows or Web startup music, place the OGG under `assets/` and set
+For Windows, iOS, or Web startup music, place the OGG under `assets/` and set
 `config.startupMusic = "re.laced.up.ogg"` and
 `config.startupMusicVolume = 0.5f`. Night Audio opens the packed asset before
 the game callbacks run and stops playback during `night_shutdown`. The same
 controls are available at runtime through `night_audio_music_play` or
 `night::Audio::playMusic`. On Web, playback waits for the first canvas click or
 key press instead of attempting autoplay, which browsers may reject.
+To enable iOS-only envelope-based haptics for a song, set
+`config.startupMusicHaptics = true` or pass a `NightAudioMusicDesc` with
+`musicHaptics = true` to `night::Audio::playMusic`. This uses Core Haptics to
+approximate musical accents from the OGG amplitude envelope; it is not Apple's
+system Music Haptics catalog/API and requires a device that supports Core Haptics.
+Android's Java runtime can attach the system `HapticGenerator` to a `MediaPlayer`
+audio session on Android 12+ (API 31) devices that support it.
 
 The Windows DX11 renderer also offers `night_app_draw_cube_pbr` and
 `night::AppLayer::drawCubePBR`. Pass a `NightPBRMaterial` with base color,

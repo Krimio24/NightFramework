@@ -4,6 +4,15 @@ public interface NightGame {
     void onUpdate(float deltaSeconds);
     void onRender(NightCanvas canvas);
 
+    default void onStart() {
+    }
+
+    default void onStop() {
+    }
+
+    default void onDestroy() {
+    }
+
     default void onTouch(float x, float y, boolean down) {
     }
 
