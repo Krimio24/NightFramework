@@ -72,6 +72,11 @@ typedef enum NightWindowStyle {
     NIGHT_WINDOW_STYLE_LIQUID_GLASS = 1
 } NightWindowStyle;
 
+typedef enum NightAntialiasing {
+    NIGHT_ANTIALIASING_NONE = 0,
+    NIGHT_ANTIALIASING_FXAA = 1
+} NightAntialiasing;
+
 /* Input Keys (subset for cross-platform games) */
 typedef enum NightKey {
     NIGHT_KEY_NONE = 0,
@@ -117,6 +122,9 @@ typedef struct NightConfig {
     bool enable_audio;
     bool vsync;
     bool resizable;
+    NightAntialiasing antialiasing;
+    bool enable_ray_traced_shadows;
+    float rain_intensity; /* Full-screen rain effect intensity in [0, 1]; 0 disables it. */
 } NightConfig;
 
 typedef struct NightColor {

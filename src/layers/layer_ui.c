@@ -15,6 +15,13 @@ NIGHT_API void night_ui_label(float x, float y, const char* text, float scale, N
     night_fb_set_draw_target(previous_target);
 }
 
+NIGHT_API void night_ui_label_font(const NightFont* font, float x, float y,
+                                   const char* text, float scale, NightColor color) {
+    uint32_t* previous_target = night_fb_set_draw_target(g_night.overlay_framebuffer);
+    night_font_draw(font, x, y, text, scale, color);
+    night_fb_set_draw_target(previous_target);
+}
+
 NIGHT_API bool night_ui_button(NightRect rect, const char* label, NightColor bg_color, NightColor text_color) {
     NightVec2 mp = night_mouse_pos();
     bool hovered = (mp.x >= rect.x && mp.x <= rect.x + rect.w && mp.y >= rect.y && mp.y <= rect.y + rect.h);

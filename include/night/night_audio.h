@@ -53,6 +53,10 @@ NIGHT_API void night_audio_music_pause(void);
 NIGHT_API void night_audio_music_resume(void);
 NIGHT_API bool night_audio_music_is_playing(void);
 NIGHT_API void night_audio_music_set_volume(float volume);
+/* PCM/float WAVE playback from assets.pak is currently available on Windows. */
+NIGHT_API bool night_audio_play_wav(const char* asset_path, bool loop);
+NIGHT_API void night_audio_stop_wav(void);
+NIGHT_API double night_audio_wav_duration(const char* asset_path);
 
 /* Event-based Audio */
 NIGHT_API NightAudioEventId night_audio_register_event(const NightAudioEventDesc* desc);

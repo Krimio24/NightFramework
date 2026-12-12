@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -11,14 +12,26 @@ import sys
 import tempfile
 import tomllib
 import zipfile
+import zlib
 from pathlib import Path
 
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_EXTENSIONS = {
-    ".c", ".cpp", ".cc", ".cxx", ".cp", ".hx", ".java", ".kt",
+    ".c", ".cpp", ".cc", ".cxx", ".cp", ".lua",
     ".m", ".mm", ".swift",
 }
+LUA_SOURCE_FILES = tuple(
+    "third_party/lua-5.4.8/src/" + filename
+    for filename in (
+        "lapi.c", "lcode.c", "lctype.c", "ldebug.c", "ldo.c", "ldump.c",
+        "lfunc.c", "lgc.c", "llex.c", "lmem.c", "lobject.c", "lopcodes.c",
+        "lparser.c", "lstate.c", "lstring.c", "ltable.c", "ltm.c", "lundump.c",
+        "lvm.c", "lzio.c", "lauxlib.c", "lbaselib.c", "lcorolib.c", "ldblib.c",
+        "liolib.c", "lmathlib.c", "loadlib.c", "loslib.c", "lstrlib.c",
+        "ltablib.c", "lutf8lib.c", "linit.c",
+    )
+)
 PACKAGE_PATTERN = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+$")
 APP_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}$")
 
@@ -76,25 +89,28 @@ def read_manifest(project, platform_override=None):
     extension = main.suffix.lower()
     if extension not in SOURCE_EXTENSIONS:
         raise NightBuildError(
-            f"Unsupported source extension '{extension}'. Use C/C++, C%, Haxe, Java or Kotlin."
+            f"Unsupported source extension '{extension}'. Use C/C++, C%, Lua, Objective-C or Swift."
         )
 
     platform = platform_override or build.get("platform", "windows")
-    if platform not in {"windows", "web", "android", "ios", "macos", "linux"}:
+    if platform not in {"windows", "web", "chromeos", "android", "ios", "macos", "linux"}:
         raise NightBuildError(
             f"Target '{platform}' is not implemented yet."
         )
+    if extension == ".lua" and platform not in {"windows", "linux", "macos"}:
+        raise NightBuildError("Lua apps currently target Windows, Linux, and macOS.")
     allowed_main_extensions = {
-        "windows": {".c", ".cpp", ".cc", ".cxx", ".cp", ".hx"},
+        "windows": {".c", ".cpp", ".cc", ".cxx", ".cp", ".lua"},
         "web": {".c", ".cpp", ".cc", ".cxx"},
-        "android": {".java", ".kt"},
+        "chromeos": {".c", ".cpp", ".cc", ".cxx"},
+        "android": {".c", ".cpp", ".cc", ".cxx"},
         "ios": {".swift"},
-        "macos": {".m", ".mm", ".c", ".cpp", ".cc", ".cxx"},
-        "linux": {".c", ".cpp", ".cc", ".cxx"},
+        "macos": {".m", ".mm", ".c", ".cpp", ".cc", ".cxx", ".lua"},
+        "linux": {".c", ".cpp", ".cc", ".cxx", ".lua"},
     }[platform]
-    if platform == "android" and extension not in {".java", ".kt"}:
+    if platform == "android" and extension not in {".c", ".cpp", ".cc", ".cxx"}:
         raise NightBuildError(
-            "Android apps must use Java or Kotlin; the Android target does not use the NDK."
+            "Android apps must use C or C++; the Android target is built with the NDK."
         )
     if extension not in allowed_main_extensions:
         allowed = ", ".join(sorted(allowed_main_extensions))
@@ -104,7 +120,8 @@ def read_manifest(project, platform_override=None):
     if not isinstance(extra_sources, list):
         raise NightBuildError("'app.sources' must be an array of project-relative source paths.")
     allowed_extra_extensions = (
-        {".java", ".kt"} if platform == "android" else
+        {".c", ".cpp", ".cc", ".cxx"}
+        if platform == "android" else
         {".c", ".cpp", ".cc", ".cxx", ".m", ".mm", ".swift"}
         if platform in {"ios", "macos"} else {".c", ".cpp", ".cc", ".cxx"}
     )
@@ -116,8 +133,8 @@ def read_manifest(project, platform_override=None):
         if source.suffix.lower() not in allowed_extra_extensions:
             raise NightBuildError(f"Additional source has an unsupported extension: {source}")
         sources.append(source)
-    if extension in {".cp", ".hx"} and sources:
-        raise NightBuildError("C% and Haxe sources manage their own source files; omit 'app.sources'.")
+    if extension == ".cp" and sources:
+        raise NightBuildError("C% sources manage their own source files; omit 'app.sources'.")
 
     configuration = build.get("configuration", "Release")
     if configuration not in {"Debug", "Release", "RelWithDebInfo", "MinSizeRel"}:
@@ -223,6 +240,29 @@ def load_cpct_module(manifest):
 def transpile_source(manifest, generated_root):
     extension = manifest["extension"]
     generated_root.mkdir(parents=True, exist_ok=True)
+    if extension == ".lua":
+        script_path = manifest["main"].relative_to(manifest["root"]).as_posix()
+        escaped_path = (
+            script_path.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        )
+        generated_file = generated_root / "main.c"
+        generated_file.write_text(
+            '#include <night.h>\n\n'
+            'int main(void) {\n'
+            '    NightConfig config = night_default_config();\n'
+            f'    config.title = "{manifest["name"]}";\n'
+            '    config.assetsPak = "assets.pak";\n'
+            f'    return night_run_lua_game(&config, "{escaped_path}");\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        native_scenes = [path for path in manifest["scene_scripts"]
+                         if path.suffix.lower() in {".c", ".cpp", ".cc", ".cxx"}]
+        return [generated_file, *manifest["sources"], *native_scenes], []
+
     if extension == ".cp":
         module = load_cpct_module(manifest)
         try:
@@ -238,49 +278,21 @@ def transpile_source(manifest, generated_root):
             getattr(transpiler, "link_libs", [])
         )
 
-    if extension == ".hx":
-        toolchains = manifest["toolchains"]
-        haxe = find_executable(toolchains.get("haxe", "haxe"), manifest["root"], "Haxe")
-        class_path = project_path(
-            manifest["root"], toolchains.get("haxe_class_path", "src"), "'toolchains.haxe_class_path'"
-        )
-        try:
-            module_name = manifest["main"].relative_to(class_path).with_suffix("").as_posix().replace("/", ".")
-        except ValueError as exc:
-            raise NightBuildError("'app.main' must be inside 'toolchains.haxe_class_path'.") from exc
-        main_class = toolchains.get("haxe_main") or module_name
-        if not isinstance(main_class, str) or not main_class:
-            raise NightBuildError("'toolchains.haxe_main' must be a Haxe module name.")
-        run_command(
-            [
-                haxe,
-                "-cp", str(class_path),
-                "-cp", str(manifest["root"]),
-                "-cp", str(manifest["framework_root"] / "bindings" / "haxe"),
-                "-main", main_class,
-                "-lib", "reflaxe",
-                "-lib", "reflaxe.cpp",
-                "-D", f"cpp-output={generated_root}",
-            ],
-            manifest["root"],
-            "Transpiling Haxe through Reflaxe/C++",
-        )
-        generated_files = sorted(generated_root.rglob("*.cpp"))
-        if not generated_files:
-            raise NightBuildError("Haxe completed but Reflaxe/C++ produced no .cpp files.")
-        for generated_file in generated_files:
-            generated_source = generated_file.read_text(encoding="utf-8")
-            generated_file.write_text(
-                '#include "night/night_haxe.hpp"\n' + generated_source,
-                encoding="utf-8",
-            )
-        native_scenes = [path for path in manifest["scene_scripts"]
-                         if path.suffix.lower() in {".c", ".cpp", ".cc", ".cxx"}]
-        return [*generated_files, *manifest["sources"], *native_scenes], []
-
     native_scenes = [path for path in manifest["scene_scripts"]
                      if path.suffix.lower() in {".c", ".cpp", ".cc", ".cxx"}]
     return [manifest["main"], *manifest["sources"], *native_scenes], []
+
+
+def stage_lua_scripts(manifest, destination):
+    if manifest["extension"] != ".lua":
+        return
+    for script in [manifest["main"], *manifest["scene_scripts"]]:
+        if script.suffix.lower() != ".lua":
+            continue
+        relative = script.relative_to(manifest["root"])
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(script, target)
 
 
 def xml_escape(value):
@@ -318,14 +330,24 @@ def write_msbuild_project(manifest, project_dir, sources, generated_root,
         "src/audio/night_audio_winrt.cpp",
         "src/core/night_assets.c",
         "src/core/night_core.c",
+        "src/core/night_haptics.c",
+        "src/core/night_lua.c",
+        "src/core/night_memory.c",
+        "src/core/night_model.c",
         "src/layers/layer_app.c",
         "src/layers/layer_systemui.c",
         "src/layers/layer_ui.c",
         "src/layers/layer_window.c",
         "src/render/night_backend_cpu.c",
         "src/render/night_backend_unavailable.c",
+        "src/render/night_dxr_shadows.cpp",
+        "src/render/night_dxr_shadows_stub.c",
+        "src/render/night_font.c",
         "src/render/night_render.c",
         "src/render/night_sprite.c",
+        "src/render/night_texture_atlas.c",
+        "src/render/night_video_sprite.c",
+        *LUA_SOURCE_FILES,
         "src/core/night_window_win32.c",
         "src/render/night_backend_dx11.c",
     ]
@@ -399,9 +421,10 @@ def write_msbuild_project(manifest, project_dir, sources, generated_root,
     )
 
     framework_libraries = [
-        "d3d11.lib", "d3dcompiler.lib", "dxgi.lib", "dxguid.lib", "gdi32.lib",
+        "d3d11.lib", "d3d12.lib", "d3dcompiler.lib", "dxgi.lib", "dxguid.lib", "gdi32.lib",
         "ole32.lib", "user32.lib", "uuid.lib", "windowscodecs.lib",
         "windowsapp.lib", "xinput9_1_0.lib",
+        "winhttp.lib", "winmm.lib", "mfplat.lib", "mfreadwrite.lib", "mfuuid.lib",
     ]
     game_libraries = [str(framework_library)]
     for library in extra_link_libraries:
@@ -409,7 +432,12 @@ def write_msbuild_project(manifest, project_dir, sources, generated_root,
             raise NightBuildError(f"Unsupported C% linker option: {library!r}")
         game_libraries.append(library[2:] + ".lib")
 
-    framework_include_dirs = {framework / "include", framework / "src"}
+    framework_include_dirs = {
+        framework / "include",
+        framework / "src",
+        framework / "third_party",
+        framework / "third_party" / "lua-5.4.8" / "src",
+    }
     game_include_dirs = {
         framework / "include",
         manifest["root"],
@@ -596,16 +624,37 @@ def version_sort_key(value):
     return tuple(int(part) for part in re.findall(r"\d+", value))
 
 
-def android_game_class(main):
-    source = main.read_text(encoding="utf-8")
-    match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;?\s*$", source, re.MULTILINE)
-    if not match:
-        return main.stem
-    return match.group(1) + "." + main.stem
+def android_ndk_root(manifest, sdk):
+    configured = manifest["toolchains"].get("android_ndk")
+    candidates = [configured, os.environ.get("ANDROID_NDK_HOME"),
+                  os.environ.get("ANDROID_NDK_ROOT")]
+    if sdk:
+        ndk_directory = sdk / "ndk"
+        if ndk_directory.is_dir():
+            candidates.extend(
+                str(path) for path in sorted(
+                    (path for path in ndk_directory.iterdir() if path.is_dir()),
+                    key=lambda path: version_sort_key(path.name),
+                    reverse=True,
+                )
+            )
+        candidates.append(str(sdk / "ndk-bundle"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate)
+        if not path.is_absolute():
+            path = manifest["root"] / path
+        if (path / "build" / "cmake" / "android.toolchain.cmake").is_file():
+            return path.resolve()
+    raise NightBuildError(
+        "Android NDK was not found. Set ANDROID_NDK_HOME or [toolchains].android_ndk."
+    )
 
 
 def build_android_project(manifest):
     sdk = android_sdk_root(manifest)
+    ndk = android_ndk_root(manifest, sdk)
     platforms = sorted(
         (path for path in (sdk / "platforms").iterdir()
          if path.is_dir() and (path / "android.jar").is_file()),
@@ -623,201 +672,161 @@ def build_android_project(manifest):
 
     platform_dir = platforms[-1]
     build_tools_dir = build_tools[-1]
-    android_jar = platform_dir / "android.jar"
     aapt2 = build_tools_dir / ("aapt2.exe" if os.name == "nt" else "aapt2")
     zipalign = build_tools_dir / ("zipalign.exe" if os.name == "nt" else "zipalign")
-    d8_jar = build_tools_dir / "lib" / "d8.jar"
     apksigner_jar = build_tools_dir / "lib" / "apksigner.jar"
-    for required in (aapt2, zipalign, d8_jar, apksigner_jar):
+    for required in (aapt2, zipalign, apksigner_jar):
         if not required.is_file():
             raise NightBuildError(f"Android build tool was not found: {required}")
 
     toolchains = manifest["toolchains"]
-    javac = find_executable(toolchains.get("javac", "javac"), manifest["root"], "Java compiler")
-    jdk_bin = Path(javac).resolve().parent
-    configured_java = toolchains.get("java")
-    java = find_executable(
-        configured_java or str(jdk_bin / ("java.exe" if os.name == "nt" else "java")),
-        manifest["root"], "Java runtime",
-    )
-    configured_keytool = toolchains.get("keytool")
-    keytool = find_executable(
-        configured_keytool or str(jdk_bin / ("keytool.exe" if os.name == "nt" else "keytool")),
-        manifest["root"], "Java keytool",
-    )
-    kotlin_sources = [manifest["main"], *manifest["sources"],
-                      *(path for path in manifest["scene_scripts"] if path.suffix.lower() == ".kt")]
-    java_sources = [manifest["main"], *manifest["sources"],
-                    *(path for path in manifest["scene_scripts"] if path.suffix.lower() == ".java")]
-    kotlin_sources = [path for path in kotlin_sources if path.suffix.lower() == ".kt"]
-    java_sources = [path for path in java_sources if path.suffix.lower() == ".java"]
-    kotlinc = None
-    if kotlin_sources:
-        kotlinc = find_executable(
-            toolchains.get("kotlinc", "kotlinc"), manifest["root"], "Kotlin compiler"
-        )
+    cmake = find_executable(toolchains.get("cmake", "cmake"), manifest["root"], "CMake")
+    java = find_executable(toolchains.get("java", "java"), manifest["root"], "Java runtime")
+    keytool = find_executable(toolchains.get("keytool", "keytool"), manifest["root"], "Java keytool")
+    abi = toolchains.get("android_abi", "arm64-v8a")
+    if abi not in {"arm64-v8a", "armeabi-v7a", "x86", "x86_64"}:
+        raise NightBuildError("[toolchains].android_abi must be a supported Android NDK ABI.")
 
     try:
-        pak_path_relative = manifest["pak_path"].relative_to(manifest["assets_dir"])
+        manifest["pak_path"].relative_to(manifest["assets_dir"])
     except ValueError:
-        pak_path_relative = None
-    if pak_path_relative is not None:
+        pass
+    else:
         raise NightBuildError("'assets.pak' must be outside the assets source directory.")
     manifest["pak_path"].parent.mkdir(parents=True, exist_ok=True)
     manifest["pak_path"].write_bytes(build_asset_pack(manifest["assets_dir"]))
 
     output_dir = manifest["output"] / "android"
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_apk = output_dir / (manifest["name"] + ".apk")
+    cmake_dir = manifest["output"] / "android-cmake"
+    cmake_dir.mkdir(parents=True, exist_ok=True)
+    build_dir = manifest["output"] / "android-build" / abi
+    build_dir.mkdir(parents=True, exist_ok=True)
+    asset_dir = cmake_dir / "assets"
+    asset_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(manifest["pak_path"], asset_dir / "assets.pak")
+
+    glue_source = ndk / "sources" / "android" / "native_app_glue" / "android_native_app_glue.c"
+    glue_include = glue_source.parent
+    if not glue_source.is_file():
+        raise NightBuildError(f"Android native_app_glue source was not found: {glue_source}")
+    framework = manifest["framework_root"]
+    source_paths = [
+        manifest["main"], *manifest["sources"], *manifest["scene_scripts"]
+    ]
+    source_entries = "\n".join(f'    "{cmake_quote(path)}"' for path in source_paths)
+    generated_cmake = [
+        "cmake_minimum_required(VERSION 3.20)",
+        f'project("{cmake_quote(manifest["name"])}" LANGUAGES C CXX)',
+        'set(NIGHT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)',
+        f'add_subdirectory("{cmake_quote(framework)}" night-framework)',
+        f'target_include_directories(nightframework PRIVATE "{cmake_quote(glue_include)}")',
+        f'add_library(android_native_app_glue STATIC "{cmake_quote(glue_source)}")',
+        f'target_include_directories(android_native_app_glue PUBLIC "{cmake_quote(glue_include)}")',
+        'target_link_libraries(android_native_app_glue PUBLIC android log)',
+        'add_library(nightgame SHARED',
+        source_entries,
+        f'    "{cmake_quote(framework / "platforms" / "android" / "native_activity.cpp")}"',
+        ')',
+        f'target_include_directories(nightgame PRIVATE "{cmake_quote(framework / "include")}" "{cmake_quote(framework / "platforms" / "android")}" "{cmake_quote(manifest["root"] / "src")}" "{cmake_quote(manifest["root"] / "scenes")}")',
+        'target_compile_features(nightgame PRIVATE c_std_99 cxx_std_17)',
+        'target_link_libraries(nightgame PRIVATE nightframework android log android_native_app_glue)',
+        'set_target_properties(nightgame PROPERTIES OUTPUT_NAME "nightgame")',
+        '',
+    ]
+    (cmake_dir / "CMakeLists.txt").write_text("\n".join(generated_cmake), encoding="utf-8")
+
+    run_command(
+        [
+            cmake, "-S", str(cmake_dir), "-B", str(build_dir),
+            "-DCMAKE_TOOLCHAIN_FILE=" + str(ndk / "build" / "cmake" / "android.toolchain.cmake"),
+            "-DANDROID_ABI=" + abi,
+            "-DANDROID_PLATFORM=android-23",
+            "-DCMAKE_BUILD_TYPE=" + manifest["configuration"],
+        ],
+        manifest["root"],
+        "Configuring Android NDK project",
+    )
+    run_command(
+        [cmake, "--build", str(build_dir), "--config", manifest["configuration"], "--target", "nightgame"],
+        manifest["root"],
+        "Building Android NDK app",
+    )
+    libraries = list(build_dir.rglob("libnightgame.so"))
+    if not libraries:
+        raise NightBuildError("Android NDK build succeeded but libnightgame.so was not produced.")
+    native_library = libraries[0]
+
     minimum_sdk = 23
-    target_sdk = int(version_sort_key(platform_dir.name)[0])
-    game_class = android_game_class(manifest["main"])
-    with tempfile.TemporaryDirectory(prefix="night-android-", dir=manifest["output"]) as temporary:
-        work_dir = Path(temporary)
-        manifest_path = work_dir / "AndroidManifest.xml"
-        manifest_path.write_text(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
-            f'    package="{xml_escape(manifest["package"])}">\n'
-            '  <uses-permission android:name="android.permission.VIBRATE" />\n'
-            '  <application android:allowBackup="false"\n'
-            f'      android:label="{xml_escape(manifest["name"])}"\n'
-            '      android:theme="@android:style/Theme.Material.NoActionBar">\n'
-            '    <activity android:name="night.android.NightActivity"\n'
-            '        android:configChanges="orientation|screenSize|keyboardHidden"\n'
-            '        android:exported="true">\n'
-            '      <meta-data android:name="night.game.class"\n'
-            f'          android:value="{xml_escape(game_class)}" />\n'
-            '      <intent-filter>\n'
-            '        <action android:name="android.intent.action.MAIN" />\n'
-            '        <category android:name="android.intent.category.LAUNCHER" />\n'
-            '      </intent-filter>\n'
-            '    </activity>\n'
-            '  </application>\n'
-            '</manifest>\n',
-            encoding="utf-8",
-        )
-        asset_dir = work_dir / "assets"
-        asset_dir.mkdir()
-        shutil.copy2(manifest["pak_path"], asset_dir / "assets.pak")
-        generated_java = work_dir / "generated-java"
-        generated_java.mkdir()
-        unsigned_apk = work_dir / "unsigned.apk"
-        run_command(
-            [
-                str(aapt2), "link", "-o", str(unsigned_apk),
-                "--manifest", str(manifest_path),
-                "--java", str(generated_java),
-                "--min-sdk-version", str(minimum_sdk),
-                "--target-sdk-version", str(target_sdk),
-                "-A", str(asset_dir),
-                "-I", str(android_jar),
-            ],
-            manifest["root"],
-            "Linking Android manifest and assets",
-        )
+    target_sdk = version_sort_key(platform_dir.name)[0]
+    if not target_sdk:
+        raise NightBuildError(f"Invalid Android SDK platform directory: {platform_dir}")
+    output_apk = output_dir / (manifest["name"] + ".apk")
+    manifest_path = cmake_dir / "AndroidManifest.xml"
+    manifest_path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+        f'    package="{xml_escape(manifest["package"])}">\n'
+        f'  <uses-sdk android:minSdkVersion="{minimum_sdk}" android:targetSdkVersion="{target_sdk}" />\n'
+        '  <uses-permission android:name="android.permission.VIBRATE" />\n'
+        '  <application android:hasCode="false" android:allowBackup="false"\n'
+        f'      android:label="{xml_escape(manifest["name"])}">\n'
+        '    <activity android:name="android.app.NativeActivity"\n'
+        '        android:configChanges="orientation|screenSize|keyboardHidden|navigation"\n'
+        '        android:exported="true">\n'
+        '      <meta-data android:name="android.app.lib_name" android:value="nightgame" />\n'
+        '      <intent-filter>\n'
+        '        <action android:name="android.intent.action.MAIN" />\n'
+        '        <category android:name="android.intent.category.LAUNCHER" />\n'
+        '      </intent-filter>\n'
+        '    </activity>\n'
+        '  </application>\n'
+        '</manifest>\n',
+        encoding="utf-8",
+    )
+    unsigned_apk = cmake_dir / "unsigned.apk"
+    run_command(
+        [str(aapt2), "link", "-o", str(unsigned_apk), "--manifest", str(manifest_path),
+         "--min-sdk-version", str(minimum_sdk), "--target-sdk-version", str(target_sdk),
+         "-A", str(asset_dir), "-I", str(platform_dir / "android.jar")],
+        manifest["root"],
+        "Packaging Android manifest and assets",
+    )
+    with zipfile.ZipFile(unsigned_apk, "a", compression=zipfile.ZIP_DEFLATED) as apk:
+        apk.write(native_library, f"lib/{abi}/libnightgame.so")
 
-        classes_dir = work_dir / "classes"
-        classes_dir.mkdir()
-        framework_sources = sorted(
-            (FRAMEWORK_ROOT / "platforms" / "android" / "src" / "main" / "java")
-            .rglob("*.java")
-        )
-        java_sources.extend(generated_java.rglob("*.java"))
-        java_sources = sorted(set(framework_sources + java_sources))
-        if java_sources:
-            run_command(
-                [
-                    javac, "--release", "8",
-                    "-classpath", str(android_jar),
-                    "-d", str(classes_dir),
-                    *[str(path) for path in java_sources],
-                ],
-                manifest["root"],
-                "Compiling Android Java sources",
-            )
-
-        kotlin_jar = None
-        if kotlin_sources:
-            kotlin_jar = work_dir / "kotlin-runtime.jar"
-            classpath = os.pathsep.join((str(android_jar), str(classes_dir)))
-            run_command(
-                [
-                    kotlinc, "-jvm-target", "1.8", "-include-runtime",
-                    "-classpath", classpath,
-                    "-d", str(kotlin_jar),
-                    *[str(path) for path in kotlin_sources],
-                ],
-                manifest["root"],
-                "Compiling Android Kotlin sources",
-            )
-
-        classes_jar = work_dir / "classes.jar"
-        with zipfile.ZipFile(classes_jar, "w", compression=zipfile.ZIP_DEFLATED) as classes:
-            for class_file in sorted(classes_dir.rglob("*.class")):
-                classes.write(class_file, class_file.relative_to(classes_dir).as_posix())
-        dex_dir = work_dir / "dex"
-        dex_dir.mkdir()
-        d8_inputs = [str(classes_jar)]
-        if kotlin_jar:
-            d8_inputs.append(str(kotlin_jar))
+    aligned_apk = cmake_dir / "aligned.apk"
+    run_command(
+        [str(zipalign), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)],
+        manifest["root"],
+        "Aligning Android APK",
+    )
+    keystore = output_dir / "debug.keystore"
+    if not keystore.is_file():
         run_command(
-            [
-                java, "-cp", str(d8_jar), "com.android.tools.r8.D8",
-                "--min-api", str(minimum_sdk), "--lib", str(android_jar),
-                "--output", str(dex_dir), *d8_inputs,
-            ],
+            [keytool, "-genkeypair", "-noprompt", "-keystore", str(keystore),
+             "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
+             "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+             "-dname", "CN=Android Debug,O=NightFramework,C=US"],
             manifest["root"],
-            "Dexing Android application",
+            "Creating local Android debug key",
         )
-        dex_file = dex_dir / "classes.dex"
-        if not dex_file.is_file():
-            raise NightBuildError("Android dexing succeeded but classes.dex was not created.")
-        with zipfile.ZipFile(unsigned_apk, "a", compression=zipfile.ZIP_DEFLATED) as apk:
-            apk.write(dex_file, "classes.dex")
-
-        aligned_apk = work_dir / "aligned.apk"
-        run_command(
-            [str(zipalign), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)],
-            manifest["root"],
-            "Aligning Android APK",
-        )
-
-        keystore = output_dir / "debug.keystore"
-        if not keystore.is_file():
-            run_command(
-                [
-                    keytool, "-genkeypair", "-noprompt",
-                    "-keystore", str(keystore),
-                    "-storepass", "android",
-                    "-keypass", "android",
-                    "-alias", "androiddebugkey",
-                    "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
-                    "-dname", "CN=Android Debug,O=NightFramework,C=US",
-                ],
-                manifest["root"],
-                "Creating local Android debug key",
-            )
-        run_command(
-            [
-                java, "-jar", str(apksigner_jar), "sign",
-                "--ks", str(keystore), "--ks-key-alias", "androiddebugkey",
-                "--ks-pass", "pass:android", "--key-pass", "pass:android",
-                "--out", str(output_apk), str(aligned_apk),
-            ],
-            manifest["root"],
-            "Signing Android APK",
-        )
-        run_command(
-            [java, "-jar", str(apksigner_jar), "verify", str(output_apk)],
-            manifest["root"],
-            "Verifying Android APK signature",
-        )
+    run_command(
+        [java, "-jar", str(apksigner_jar), "sign", "--ks", str(keystore),
+         "--ks-key-alias", "androiddebugkey", "--ks-pass", "pass:android",
+         "--key-pass", "pass:android", "--out", str(output_apk), str(aligned_apk)],
+        manifest["root"],
+        "Signing Android APK",
+    )
+    run_command(
+        [java, "-jar", str(apksigner_jar), "verify", str(output_apk)],
+        manifest["root"],
+        "Verifying Android APK signature",
+    )
     if not output_apk.is_file():
         raise NightBuildError(f"Android build did not produce the APK: {output_apk}")
     print(f"[Night] Built Android app in {output_apk}")
     return output_apk
-
 
 def cmake_quote(value):
     return str(value).replace("\\", "/").replace(";", "\\;").replace('"', '\\"')
@@ -853,7 +862,12 @@ def build_native_project(manifest):
     framework = cmake_quote(manifest["framework_root"])
     project_root = cmake_quote(manifest["root"])
     artifact = cmake_quote(artifact_dir)
-    sources = [manifest["main"], *manifest["sources"], *manifest["scene_scripts"]]
+    if manifest["extension"] == ".lua":
+        generated_root = output_root / "generated" / platform
+        generated_root.mkdir(parents=True, exist_ok=True)
+        sources, _ = transpile_source(manifest, generated_root)
+    else:
+        sources = [manifest["main"], *manifest["sources"], *manifest["scene_scripts"]]
     if platform == "ios":
         entrypoint = generated_dir / "NightAppDelegate.swift"
         shutil.copy2(
@@ -937,6 +951,7 @@ def build_native_project(manifest):
     else:
         executable = artifact_dir / manifest["name"]
         shutil.copy2(manifest["pak_path"], artifact_dir / manifest["pak_path"].name)
+        stage_lua_scripts(manifest, artifact_dir)
     if not executable.exists():
         raise NightBuildError(f"Build succeeded but the app output was not found: {executable}")
     print(f"[Night] Built {platform} app in {executable}")
@@ -947,7 +962,7 @@ def build_project(project, platform_override=None):
     manifest = read_manifest(project, platform_override)
     output_root = manifest["output"]
     output_root.mkdir(parents=True, exist_ok=True)
-    if manifest["platform"] == "web":
+    if manifest["platform"] in {"web", "chromeos"}:
         return build_web_project(manifest)
     if manifest["platform"] == "android":
         return build_android_project(manifest)
@@ -1038,6 +1053,7 @@ def build_project(project, platform_override=None):
         if not artifact.is_file():
             raise NightBuildError(f"Build succeeded but required output was not found: {artifact}")
     shutil.copy2(manifest["pak_path"], binary_dir / manifest["pak_path"].name)
+    stage_lua_scripts(manifest, binary_dir)
     runtime_dir = binary_dir / "runtime"
     for runtime_dll in binary_dir.glob("*.dll"):
         if runtime_dll.name.casefold() in {"nightframework.dll", "game.dll"}:
@@ -1050,25 +1066,82 @@ def build_project(project, platform_override=None):
     shader_output_dir = runtime_dir / "shaders"
     shader_output_dir.mkdir(parents=True, exist_ok=True)
     for shader_name in (
-        "fullscreen_vs.hlsl", "framebuffer_ps.hlsl",
-        "pbr_vs.hlsl", "pbr_ps.hlsl", "pbr_shadow_vs.hlsl",
+        "fullscreen_vs.hlsl", "framebuffer_ps.hlsl", "fxaa_ps.hlsl",
+        "rain_ps.hlsl", "pbr_vs.hlsl", "pbr_ps.hlsl", "pbr_shadow_vs.hlsl",
     ):
         shader_source = shader_source_dir / shader_name
         if not shader_source.is_file():
             raise NightBuildError(f"Required DirectX shader was not found: {shader_source}")
         shutil.copy2(shader_source, shader_output_dir / shader_name)
+    program_files_x86 = os.environ.get("ProgramFiles(x86)")
+    dxc_candidates = sorted(
+        (Path(program_files_x86) / "Windows Kits" / "10" / "bin").glob("*/x64/dxc.exe")
+    ) if program_files_x86 else []
+    dxc = shutil.which("dxc") or (str(dxc_candidates[-1]) if dxc_candidates else None)
+    if dxc:
+        run_command(
+            [dxc, "-T", "lib_6_3", "-exports", "RayGen;Miss;ClosestHit", "-Fo",
+             str(shader_output_dir / "rt_shadows.dxil"),
+             str(shader_source_dir / "rt_shadows.hlsl")],
+            manifest["root"],
+            "Compiling DXR shadow shader",
+        )
+    else:
+        print("[Night] DXC was not found; DXR shadows will use the rasterized fallback.")
     print(f"[Night] Built {executable}")
     return executable
 
 
+def write_chromeos_icon(path, size):
+    rows = bytearray()
+    margin = size * 0.22
+    stroke = size * 0.14
+    diagonal_width = stroke / size / 2
+    for y in range(size):
+        rows.append(0)
+        fraction_y = y / size
+        diagonal_x = 0.70 - ((fraction_y - 0.22) / 0.56) * 0.40
+        for x in range(size):
+            fraction_x = x / size
+            in_stem = (
+                margin <= x <= margin + stroke
+                or size - margin - stroke <= x <= size - margin
+            ) and margin <= y <= size - margin
+            in_diagonal = (
+                margin <= y <= size - margin
+                and abs(fraction_x - diagonal_x) <= diagonal_width
+            )
+            if in_stem or in_diagonal:
+                rows.extend((112, 220, 255, 255))
+            else:
+                rows.extend((12, 17, 28, 255))
+
+    def png_chunk(kind, data):
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+        + png_chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+        + png_chunk(b"IEND", b"")
+    )
+    path.write_bytes(png)
+
+
 def build_web_project(manifest):
-    if manifest["extension"] in {".cp", ".hx"}:
+    if manifest["extension"] == ".cp":
         raise NightBuildError(
             "The WebAssembly target currently requires a C or C++ entry source."
         )
     emcc = find_emscripten(manifest, "emcc", "emcc", "Emscripten C compiler")
     empp = find_emscripten(manifest, "empp", "em++", "Emscripten C++ compiler")
-    output_dir = manifest["output"] / "web"
+    chromeos_pwa = manifest["platform"] == "chromeos"
+    output_dir = manifest["output"] / ("chromeos" if chromeos_pwa else "web")
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
         manifest["pak_path"].relative_to(manifest["assets_dir"])
@@ -1083,6 +1156,9 @@ def build_web_project(manifest):
         "src/audio/night_audio.c",
         "src/core/night_assets.c",
         "src/core/night_core.c",
+        "src/core/night_haptics.c",
+        "src/core/night_memory.c",
+        "src/core/night_model.c",
         "src/core/night_platform_stubs.c",
         "src/layers/layer_app.c",
         "src/layers/layer_systemui.c",
@@ -1090,8 +1166,13 @@ def build_web_project(manifest):
         "src/layers/layer_window.c",
         "src/render/night_backend_cpu.c",
         "src/render/night_backend_unavailable.c",
+        "src/render/night_dxr_shadows_stub.c",
+        "src/render/night_backend_webgl.c",
+        "src/render/night_font.c",
         "src/render/night_render.c",
         "src/render/night_sprite.c",
+        "src/render/night_texture_atlas.c",
+        "src/render/night_video_sprite.c",
     ]
     framework = manifest["framework_root"]
     framework_wasm = output_dir / "NightFramework.wasm"
@@ -1340,6 +1421,102 @@ EM_JS(int, night_js_gamepad_rumble_impl,
     return 0;
 });
 
+EM_JS(int, night_js_webgl_init_impl, (int width, int height), {
+    var canvas = Module.canvas;
+    if (canvas) {
+        canvas.width = width;
+        canvas.height = height;
+    }
+    var gl = canvas && canvas.getContext("webgl2", { alpha: false, antialias: false });
+    if (!gl) {
+        console.error("NightFramework requires WebGL 2 for this renderer.");
+        return 0;
+    }
+    var compile = function(type, source) {
+        var shader = gl.createShader(type);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            console.error("NightFramework WebGL shader failed:", gl.getShaderInfoLog(shader));
+            gl.deleteShader(shader);
+            return null;
+        }
+        return shader;
+    };
+    var vertex = compile(gl.VERTEX_SHADER,
+        "#version 300 es\nin vec2 a_position; in vec2 a_uv; out vec2 v_uv;" +
+        "void main(){ gl_Position=vec4(a_position,0.0,1.0); v_uv=a_uv; }");
+    var fragment = compile(gl.FRAGMENT_SHADER,
+        "#version 300 es\nprecision mediump float; in vec2 v_uv;" +
+        "uniform sampler2D u_texture; out vec4 night_color;" +
+        "void main(){ night_color=texture(u_texture,v_uv); }");
+    if (!vertex || !fragment) return 0;
+    var program = gl.createProgram();
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.linkProgram(program);
+    gl.deleteShader(vertex);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        console.error("NightFramework WebGL program failed:", gl.getProgramInfoLog(program));
+        gl.deleteProgram(program);
+        return 0;
+    }
+    var buffer = gl.createBuffer();
+    var texture = gl.createTexture();
+    if (!buffer || !texture) return 0;
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        -1, -1, 0, 1,  1, -1, 1, 1,
+        -1,  1, 0, 0,  1,  1, 1, 0
+    ]), gl.STATIC_DRAW);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.useProgram(program);
+    gl.enableVertexAttribArray(gl.getAttribLocation(program, "a_position"));
+    gl.vertexAttribPointer(gl.getAttribLocation(program, "a_position"), 2, gl.FLOAT, false, 16, 0);
+    gl.enableVertexAttribArray(gl.getAttribLocation(program, "a_uv"));
+    gl.vertexAttribPointer(gl.getAttribLocation(program, "a_uv"), 2, gl.FLOAT, false, 16, 8);
+    gl.uniform1i(gl.getUniformLocation(program, "u_texture"), 0);
+    gl.viewport(0, 0, width, height);
+    Module.__nightWebGL = { gl: gl, program: program, buffer: buffer, texture: texture,
+                            width: 0, height: 0 };
+    return 1;
+});
+
+EM_JS(void, night_js_webgl_shutdown_impl, (void), {
+    var state = Module.__nightWebGL;
+    if (!state) return;
+    state.gl.deleteTexture(state.texture);
+    state.gl.deleteBuffer(state.buffer);
+    state.gl.deleteProgram(state.program);
+    Module.__nightWebGL = null;
+});
+
+EM_JS(void, night_js_webgl_present_impl,
+      (const uint32_t* pixels, int width, int height), {
+    var state = Module.__nightWebGL;
+    if (!state || !pixels || width <= 0 || height <= 0) return;
+    var gl = state.gl;
+    gl.viewport(0, 0, width, height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, state.texture);
+    var bytes = HEAPU8.subarray(pixels, pixels + width * height * 4);
+    if (state.width !== width || state.height !== height) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0,
+                      gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        state.width = width;
+        state.height = height;
+    } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height,
+                         gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    }
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+});
+
 EM_JS(void, night_js_canvas_present_impl,
       (const uint32_t* pixels, int width, int height), {
     var canvas = Module.canvas;
@@ -1410,6 +1587,19 @@ EMSCRIPTEN_KEEPALIVE void night_js_canvas_present(const uint32_t* pixels,
     night_js_canvas_present_impl(pixels, width, height);
 }
 
+EMSCRIPTEN_KEEPALIVE int night_js_webgl_init(int width, int height) {
+    return night_js_webgl_init_impl(width, height);
+}
+
+EMSCRIPTEN_KEEPALIVE void night_js_webgl_shutdown(void) {
+    night_js_webgl_shutdown_impl();
+}
+
+EMSCRIPTEN_KEEPALIVE void night_js_webgl_present(const uint32_t* pixels,
+                                                  int width, int height) {
+    night_js_webgl_present_impl(pixels, width, height);
+}
+
 EMSCRIPTEN_KEEPALIVE void night_web_key(int key, int down) {
     night_platform_apply_key(key, down != 0);
 }
@@ -1444,7 +1634,8 @@ EMSCRIPTEN_KEEPALIVE void night_web_gamepad(int gamepad, int connected, int butt
 
         run_command(
             [
-                emcc, "-O2", "-fPIC", "-sSIDE_MODULE=1",
+                emcc, "-O2", "-fPIC", "-sSIDE_MODULE=1", "-sFETCH=1",
+                "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2",
                 "-I", str(framework / "include"),
                 "-I", str(framework / "src"),
                 *[str(framework / source) for source in framework_sources],
@@ -1457,7 +1648,8 @@ EMSCRIPTEN_KEEPALIVE void night_web_gamepad(int gamepad, int connected, int butt
 
         run_command(
             [
-                empp, "-O2", "-std=c++17", "-sMAIN_MODULE=1",
+                empp, "-O2", "-std=c++17", "-sMAIN_MODULE=1", "-sFETCH=1",
+                "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2",
                 "-sALLOW_MEMORY_GROWTH=1", "-sFORCE_FILESYSTEM=1",
                 "-sENVIRONMENT=web", "-sNO_EXIT_RUNTIME=1",
                 "-I", str(framework / "include"),
@@ -1475,12 +1667,30 @@ EMSCRIPTEN_KEEPALIVE void night_web_gamepad(int gamepad, int connected, int butt
             "Building game.js and game.wasm",
         )
 
+    pwa_head = (
+        '  <meta name="theme-color" content="#0c111c">\n'
+        '  <link rel="manifest" href="./manifest.webmanifest">\n'
+        if chromeos_pwa else ""
+    )
+    pwa_registration = (
+        "  <script>\n"
+        "    if ('serviceWorker' in navigator) {\n"
+        "      window.addEventListener('load', function() {\n"
+        "        navigator.serviceWorker.register('./service-worker.js').catch(function(error) {\n"
+        "          console.error('NightFramework service worker registration failed:', error);\n"
+        "        });\n"
+        "      });\n"
+        "    }\n"
+        "  </script>\n"
+        if chromeos_pwa else ""
+    )
     html = (
         "<!doctype html>\n"
         '<html lang="en">\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"{pwa_head}"
         f"  <title>{manifest['name']}</title>\n"
         "  <style>\n"
         "    html, body { width: 100%; height: 100%; margin: 0; background: #0c111c; }\n"
@@ -1499,11 +1709,89 @@ EMSCRIPTEN_KEEPALIVE void night_web_gamepad(int gamepad, int connected, int butt
         "    };\n"
         "  </script>\n"
         '  <script src="game.js"></script>\n'
+        f"{pwa_registration}"
         "</body>\n"
         "</html>\n"
     )
     (output_dir / "App.html").write_text(html, encoding="utf-8")
+    if chromeos_pwa:
+        cache_key = re.sub(
+            r"[^A-Za-z0-9_-]", "-", f"{manifest['package']}-{manifest['name']}"
+        )
+        pwa_manifest = {
+            "id": f"./?app={cache_key}",
+            "name": manifest["name"],
+            "short_name": manifest["name"][:12].strip(),
+            "start_url": "./App.html",
+            "scope": "./",
+            "display": "standalone",
+            "background_color": "#0c111c",
+            "theme_color": "#0c111c",
+            "icons": [
+                {"src": "./icon-192.png", "sizes": "192x192", "type": "image/png"},
+                {"src": "./icon-512.png", "sizes": "512x512", "type": "image/png"},
+            ],
+        }
+        (output_dir / "manifest.webmanifest").write_text(
+            json.dumps(pwa_manifest, indent=2) + "\n", encoding="utf-8"
+        )
+        write_chromeos_icon(output_dir / "icon-192.png", 192)
+        write_chromeos_icon(output_dir / "icon-512.png", 512)
+        cache_digest = hashlib.sha256()
+        for cached_asset in (
+            output_dir / "App.html",
+            output_dir / "game.js",
+            output_dir / "game.wasm",
+            output_dir / "NightFramework.wasm",
+            output_dir / "manifest.webmanifest",
+            output_dir / "icon-192.png",
+            output_dir / "icon-512.png",
+        ):
+            with cached_asset.open("rb") as asset_file:
+                for chunk in iter(lambda: asset_file.read(65536), b""):
+                    cache_digest.update(chunk)
+        build_id = cache_digest.hexdigest()[:12]
+        service_worker = f"""const CACHE_NAME = "night-{cache_key}-{build_id}";
+const APP_ASSETS = [
+  "./App.html",
+  "./game.js",
+  "./game.wasm",
+  "./NightFramework.wasm",
+  "./manifest.webmanifest",
+  "./icon-192.png",
+  "./icon-512.png"
+];
+
+self.addEventListener("install", event => {{
+  event.waitUntil(caches.open(CACHE_NAME)
+    .then(cache => cache.addAll(APP_ASSETS))
+    .then(() => self.skipWaiting()));
+}});
+
+self.addEventListener("activate", event => {{
+  event.waitUntil(caches.keys()
+    .then(keys => Promise.all(keys
+      .filter(key => key.startsWith("night-{cache_key}-") && key !== CACHE_NAME)
+      .map(key => caches.delete(key))))
+    .then(() => self.clients.claim()));
+}});
+
+self.addEventListener("fetch", event => {{
+  const request = event.request;
+  if (request.method !== "GET" || new URL(request.url).origin !== self.location.origin) return;
+  event.respondWith(caches.match(request).then(cached => cached || fetch(request)));
+}});
+"""
+        (output_dir / "service-worker.js").write_text(service_worker, encoding="utf-8")
+
     required = (framework_wasm, game_js, game_wasm, output_dir / "App.html")
+    if chromeos_pwa:
+        required += (
+            output_dir / "manifest.webmanifest",
+            output_dir / "service-worker.js",
+            output_dir / "icon-192.png",
+            output_dir / "icon-512.png",
+        )
     missing = [path for path in required if not path.is_file()]
     if missing:
         raise NightBuildError(
@@ -1516,6 +1804,11 @@ EMSCRIPTEN_KEEPALIVE void night_web_gamepad(int gamepad, int connected, int butt
 def run_project(project):
     manifest = read_manifest(project)
     executable = build_project(project)
+    if manifest["platform"] == "chromeos":
+        raise NightBuildError(
+            f"ChromeOS PWA built at {executable}; serve its folder over HTTPS, "
+            "then install it from Chrome."
+        )
     if manifest["platform"] == "web":
         raise NightBuildError(
             f"Web app built at {executable}; serve its folder over HTTP to run it in a browser."
@@ -1534,46 +1827,42 @@ def run_project(project):
 
 def new_project(destination, name, language, framework_root, platform=None):
     destination = Path(destination).resolve()
-    if language not in {"c", "cpp", "cp", "hx", "java", "kotlin", "objc", "swift"}:
-        raise NightBuildError("Choose one of: c, cpp, cp, hx, java, kotlin, objc or swift.")
+    if language not in {"c", "cpp", "cp", "lua", "objc", "swift"}:
+        raise NightBuildError("Choose one of: c, cpp, cp, lua, objc or swift.")
     name = name or destination.name
     if not APP_NAME_PATTERN.fullmatch(name):
         raise NightBuildError("App name contains unsupported characters.")
 
     extensions = {
-        "c": ".c", "cpp": ".cpp", "cp": ".cp", "hx": ".hx",
-        "java": ".java", "kotlin": ".kt",
+        "c": ".c", "cpp": ".cpp", "cp": ".cp", "lua": ".lua",
         "objc": ".m", "swift": ".swift",
     }
     platform = platform or {
-        "java": "android", "kotlin": "android", "swift": "ios", "objc": "macos"
+        "swift": "ios", "objc": "macos"
     }.get(language, "windows")
-    if platform not in {"windows", "web", "android", "ios", "macos", "linux"}:
+    if platform not in {"windows", "web", "chromeos", "android", "ios", "macos", "linux"}:
         raise NightBuildError(f"Unknown target platform: {platform}")
-    if platform == "android" and language not in {"java", "kotlin"}:
-        raise NightBuildError("Android projects must use Java or Kotlin; the Android target does not use the NDK.")
+    if platform == "android" and language not in {"c", "cpp"}:
+        raise NightBuildError("Android projects must use C or C++ and the Android NDK.")
     if platform == "ios" and language != "swift":
         raise NightBuildError("iOS projects use a Swift entry point and the native Objective-C host.")
-    if platform == "web" and language not in {"c", "cpp"}:
-        raise NightBuildError("WebAssembly projects currently require a C or C++ entry point.")
-    if platform == "linux" and language not in {"c", "cpp"}:
-        raise NightBuildError("Linux projects currently require a C or C++ entry point.")
-    if platform == "macos" and language not in {"c", "cpp", "objc"}:
-        raise NightBuildError("macOS projects currently require C, C++, or Objective-C.")
-    if language in {"java", "kotlin"} and platform != "android":
-        raise NightBuildError("Java and Kotlin projects currently target Android.")
+    if platform in {"web", "chromeos"} and language not in {"c", "cpp"}:
+        raise NightBuildError(
+            "WebAssembly and ChromeOS projects currently require a C or C++ entry point."
+        )
+    if platform == "linux" and language not in {"c", "cpp", "lua"}:
+        raise NightBuildError("Linux projects currently require a C, C++, or Lua entry point.")
+    if platform == "macos" and language not in {"c", "cpp", "lua", "objc"}:
+        raise NightBuildError("macOS projects currently require C, C++, Lua, or Objective-C.")
+    if language == "lua" and platform not in {"windows", "linux", "macos"}:
+        raise NightBuildError("Lua apps currently target Windows, Linux, and macOS.")
     if language == "objc" and platform != "macos":
         raise NightBuildError("Objective-C app templates currently target macOS.")
     if language == "swift" and platform != "ios":
         raise NightBuildError("Swift app templates currently target iOS.")
     main_relative = Path("src") / ("main" + extensions[language])
     scene_relative = Path("scenes") / ("MainScene" + extensions[language])
-    if language == "hx":
-        main_relative = Path("src") / "Main.hx"
-        scene_relative = Path("scenes") / "MainScene.hx"
-    elif language in {"java", "kotlin"}:
-        main_relative = Path("src") / ("MainGame" + extensions[language])
-    elif language == "swift":
+    if language == "swift":
         main_relative = Path("src") / "MainGame.swift"
     elif language == "objc":
         scene_relative = Path("scenes") / "MainScene.h"
@@ -1600,26 +1889,11 @@ def new_project(destination, name, language, framework_root, platform=None):
             "",
             "[toolchains]",
             'cpct_python = ""',
-            'haxe = "haxe"',
-            'haxe_class_path = "src"',
-            'haxe_main = "Main"',
             "",
         ]
     )
 
-    if language == "java":
-        source = (framework / "platforms" / "android" / "templates" / "MainGame.java")
-        source = source.read_text(encoding="utf-8").replace("{{PACKAGE}}", package)
-        scene_source = (
-            framework / "platforms" / "android" / "templates" / "MainScene.java"
-        ).read_text(encoding="utf-8").replace("{{PACKAGE}}", package)
-    elif language == "kotlin":
-        source = (framework / "platforms" / "android" / "templates" / "MainGame.kt")
-        source = source.read_text(encoding="utf-8").replace("{{PACKAGE}}", package)
-        scene_source = (
-            framework / "platforms" / "android" / "templates" / "MainScene.kt"
-        ).read_text(encoding="utf-8").replace("{{PACKAGE}}", package)
-    elif language == "swift":
+    if language == "swift":
         source = (framework / "platforms" / "ios" / "templates" / "MainGame.swift")
         source = source.read_text(encoding="utf-8")
         scene_source = (
@@ -1684,26 +1958,24 @@ namespace (app.main) {
     }
 }
 """
-    else:
-        source = """package;
+    elif language == "lua":
+        source = """local scene = require("scenes.MainScene")
 
-import night.Night;
-import night.SystemUI;
-import scenes.MainScene;
+function on_init()
+    if scene.on_init then scene.on_init() end
+end
 
-class Main {
-    static function main():Void {
-        if (!Night.init("NightFramework App", "assets.pak")) return;
-        SystemUI.setTheme(Night.MATERIAL_EXPRESSIVE);
-        var scene = new MainScene();
-        while (Night.pollEvents()) {
-            Night.beginFrame();
-            scene.render();
-            Night.endFrame();
-        }
-        Night.shutdown();
-    }
-}
+function on_update(dt)
+    if scene.on_update then scene.on_update(dt) end
+end
+
+function on_render()
+    if scene.on_render then scene.on_render() end
+end
+
+function on_shutdown()
+    if scene.on_shutdown then scene.on_shutdown() end
+end
 """
 
     if language == "c":
@@ -1766,37 +2038,8 @@ void scene_render(void*) {
     }
 }
 """
-    elif language in {"java", "kotlin"}:
-        scene_relative = Path("scenes") / ("MainScene" + extensions[language])
     elif language == "swift":
         scene_relative = Path("scenes") / "MainScene.swift"
-    elif language == "hx":
-        scene_source = """package scenes;
-
-import cxx.SharedPtr;
-import night.AppLayer;
-import night.Sprite;
-import night.SystemUI;
-
-class MainScene {
-    var wallpaper:SharedPtr<Sprite>;
-    var loaded:Bool = false;
-
-    public function new() {
-        wallpaper = new Sprite();
-        loaded = wallpaper.load("bg.png");
-        if (!loaded) {
-            SystemUI.snackBar("Assets", "Add bg.png to the assets folder", 4.0);
-        }
-    }
-
-    public function render():Void {
-        AppLayer.clear(20, 24, 36, 255);
-        if (loaded) AppLayer.add(wallpaper);
-    }
-}
-"""
-        scene_relative = Path("scenes") / "MainScene.hx"
     elif language == "cp":
         scene_source = """void scene_render() {
     @c {
@@ -1808,6 +2051,40 @@ class MainScene {
 """
         scene_impl_relative = scene_relative
         scene_impl = scene_source
+    elif language == "lua":
+        scene_source = """local Scene = {}
+local model
+
+function Scene.on_init()
+    night.graphics.camera(0, 0, -6, 0, 0, 0, 60)
+    model = night.model.load("models/cube.obj")
+end
+
+function Scene.on_update(dt)
+    Scene.elapsed = (Scene.elapsed or 0) + dt
+end
+
+function Scene.on_render()
+    night.graphics.clear(20, 24, 36, 255)
+    night.graphics.grid(10, 1, 80, 90, 110, 255)
+    night.graphics.model(model, {
+        position = {x = 0, y = 0, z = 0},
+        rotation = {x = 0, y = Scene.elapsed or 0, z = 0},
+        scale = {x = 1, y = 1, z = 1},
+        color = {r = 80, g = 160, b = 240, a = 255}
+    })
+    night.graphics.cube({
+        position = {x = 2, y = 0, z = 0},
+        rotation = {x = 0, y = Scene.elapsed or 0, z = 0},
+        scale = {x = 0.5, y = 0.5, z = 0.5},
+        color = {r = 240, g = 160, b = 80, a = 255}
+    })
+    night.graphics.label(24, 24, "Lua 5.4 - NightFramework", 2,
+                         255, 255, 255, 255)
+end
+
+return Scene
+"""
 
     files = {
         Path("app.toml"): manifest,
@@ -1820,12 +2097,27 @@ class MainScene {
             f'python "{(framework / "tools" / "night.py").as_posix()}" %*\r\n'
         ),
     }
+    if language == "lua":
+        files[Path("assets") / "models" / "cube.obj"] = """# NightFramework starter cube
+v -0.5 -0.5 0.5
+v 0.5 -0.5 0.5
+v 0.5 0.5 0.5
+v -0.5 0.5 0.5
+v -0.5 -0.5 -0.5
+v 0.5 -0.5 -0.5
+v 0.5 0.5 -0.5
+v -0.5 0.5 -0.5
+f 1 2 3 4
+f 6 5 8 7
+f 5 1 4 8
+f 2 6 7 3
+f 4 3 7 8
+f 5 6 2 1
+"""
     if language in {"c", "cpp"}:
         files[scene_impl_relative] = scene_impl
     elif language == "objc":
         files[scene_impl_relative] = scene_impl
-    elif language in {"java", "kotlin"}:
-        files[scene_relative] = scene_source
     elif language == "cp":
         files[main_relative] = source.replace(
             "#include<night.h>", "#include<night.h>\n#include<../scenes/MainScene>"
@@ -1851,7 +2143,7 @@ class MainScene {
 
 def doctor():
     print(f"Python {sys.version.split()[0]} (TOML support: {'yes' if sys.version_info >= (3, 11) else 'no'})")
-    for tool in ("cmake", "haxe", "cpct.py"):
+    for tool in ("cmake", "cpct.py"):
         print(f"{tool}: {shutil.which(tool) or 'not found'}")
     try:
         print(f"MSBuild: {find_msbuild()}")
@@ -1869,12 +2161,12 @@ def main(argv=None):
     create.add_argument("--name")
     create.add_argument(
         "--language",
-        choices=("c", "cpp", "cp", "hx", "java", "kotlin", "objc", "swift"),
+        choices=("c", "cpp", "cp", "lua", "objc", "swift"),
         default="cpp",
     )
     create.add_argument(
         "--platform",
-        choices=("windows", "web", "android", "ios", "macos", "linux"),
+        choices=("windows", "web", "chromeos", "android", "ios", "macos", "linux"),
     )
     create.add_argument("--framework", type=Path, default=FRAMEWORK_ROOT)
 
@@ -1882,7 +2174,7 @@ def main(argv=None):
     build.add_argument("project", nargs="?", type=Path, default=Path.cwd())
     build.add_argument(
         "--platform",
-        choices=("windows", "web", "android", "ios", "macos", "linux"),
+        choices=("windows", "web", "chromeos", "android", "ios", "macos", "linux"),
         help="override app.toml's build.platform for this build",
     )
 

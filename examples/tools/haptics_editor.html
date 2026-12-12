@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Editor Night Haptics</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px/1.45 system-ui, sans-serif;
+      background: #10131a;
+      color: #eef2ff;
+    }
+    body { max-width: 1000px; margin: 32px auto; padding: 0 18px; }
+    h1 { margin-bottom: 4px; }
+    .muted, .hint { color: #aab4ca; }
+    .toolbar, .pulse {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: end;
+      gap: 12px;
+      margin: 14px 0;
+    }
+    button, input {
+      border: 1px solid #39445a;
+      border-radius: 7px;
+      background: #1b2230;
+      color: inherit;
+      padding: 8px 10px;
+    }
+    button { cursor: pointer; }
+    button:hover { background: #29344a; }
+    label { display: grid; gap: 4px; color: #b9c5db; font-size: 13px; }
+    input[type="number"] { width: 100px; }
+    .pulse {
+      background: #171d29;
+      border: 1px solid #2c3548;
+      border-radius: 9px;
+      padding: 10px;
+    }
+    .pulse button { margin-left: auto; }
+    #timeline {
+      min-height: 46px;
+      position: relative;
+      border-left: 1px solid #65708a;
+      border-bottom: 1px solid #65708a;
+      background: repeating-linear-gradient(90deg, transparent 0 9.9%, #ffffff0c 10%);
+      margin: 18px 0 26px;
+    }
+    .bar {
+      position: absolute;
+      min-width: 3px;
+      height: 24px;
+      top: 10px;
+      border-radius: 4px;
+      background: linear-gradient(90deg, #51d6bd, #8b83ff);
+    }
+    .bar span {
+      position: absolute;
+      left: 5px;
+      top: 2px;
+      white-space: nowrap;
+      font-size: 11px;
+      color: #0c111a;
+    }
+    .playhead {
+      position: absolute;
+      z-index: 2;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #ff6b78;
+      pointer-events: none;
+    }
+    .video-panel {
+      margin: 18px 0;
+      padding: 14px;
+      border: 1px solid #2c3548;
+      border-radius: 9px;
+      background: #171d29;
+    }
+    .video-panel video {
+      display: block;
+      width: 100%;
+      max-height: 440px;
+      margin-top: 12px;
+      background: #080a0f;
+    }
+    .chart-settings {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: end;
+      margin: 14px 0;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      background: #171d29;
+      border-radius: 9px;
+      padding: 14px;
+    }
+    .status { min-height: 1.5em; color: #8fe6c8; }
+    .error { color: #ff9a9a; }
+  </style>
+</head>
+<body>
+  <h1>Editor Night Haptics</h1>
+  <p class="muted">Carga un video local como guía, marca los golpes hápticos en su línea de tiempo y exporta el archivo <code>.haptics</code>. El video no se sube ni se incluye en el archivo exportado.</p>
+
+  <div class="toolbar">
+    <button id="loadVideo">Cargar video</button>
+    <button id="markPulse">Marcar pulso en el video</button>
+    <button id="syncPreview">Reproducir video + hápticos</button>
+    <button id="add">Añadir pulso</button>
+    <button id="preview">Probar hápticos</button>
+    <button id="export">Descargar .haptics</button>
+    <button id="import">Abrir .haptics</button>
+    <input id="file" type="file" accept=".haptics,.json,application/json" hidden>
+    <input id="videoFile" type="file" accept="video/*" hidden>
+  </div>
+  <div class="chart-settings">
+    <label>Nombre del chart<input id="chartName" value="YARARA" maxlength="80"></label>
+    <label>BPM<input id="chartBpm" type="number" min="1" max="400" value="120"></label>
+    <label>Beats por compás<input id="beatsPerBar" type="number" min="1" max="64" value="4"></label>
+  </div>
+
+  <section class="video-panel">
+    <strong>Video de referencia</strong>
+    <p class="hint">Reproduce o pausa el video y pulsa “Marcar pulso” para usar el tiempo actual. También puedes hacer clic en la línea de tiempo para buscar esa posición.</p>
+    <video id="video" controls playsinline preload="metadata"></video>
+  </section>
+
+  <p class="hint">Intensidad low/high: de 0 a 1. Los pulsos simultáneos se mezclan usando la intensidad más fuerte de cada motor.</p>
+  <div id="pulses"></div>
+  <div id="timeline" aria-label="Línea de tiempo háptica sincronizada con el video"></div>
+  <p id="status" class="status" role="status"></p>
+  <h2>Vista previa del archivo</h2>
+  <pre id="output"></pre>
+
+  <script>
+    const pulsesElement = document.querySelector("#pulses");
+    const timeline = document.querySelector("#timeline");
+    const output = document.querySelector("#output");
+    const status = document.querySelector("#status");
+    const fileInput = document.querySelector("#file");
+    const videoElement = document.querySelector("#video");
+    const videoFileInput = document.querySelector("#videoFile");
+    let videoUrl = null;
+    let timelineEnd = 0.1;
+    let synchronizedPreview = false;
+    let synchronizedPulses = new Set();
+    let synchronizedFrame = 0;
+    let pulses = [{ start: 0, duration: 0.12, low: 0.8, high: 0.35 }];
+
+    function numberField(title, key, value, step, min, max, index) {
+      const label = document.createElement("label");
+      label.textContent = title;
+      const input = document.createElement("input");
+      input.type = "number";
+      input.step = step;
+      input.min = min;
+      input.max = max;
+      input.value = value;
+      input.addEventListener("input", () => {
+        pulses[index][key] = Number(input.value);
+        refreshPreview();
+      });
+      label.append(input);
+      return label;
+    }
+
+    function refreshPreview() {
+      const pulseEnd = Math.max(0.1, ...pulses.map(pulse => pulse.start + pulse.duration));
+      const mediaEnd = Number.isFinite(videoElement.duration) ? videoElement.duration : 0;
+      timelineEnd = Math.max(0.1, pulseEnd, mediaEnd);
+      timeline.replaceChildren();
+      for (const pulse of pulses) {
+        const bar = document.createElement("div");
+        bar.className = "bar";
+        bar.style.left = `${Math.max(0, pulse.start / timelineEnd * 100)}%`;
+        bar.style.width = `${Math.max(0.5, pulse.duration / timelineEnd * 100)}%`;
+        const text = document.createElement("span");
+        text.textContent = `L ${pulse.high.toFixed(2)} / R ${pulse.low.toFixed(2)}`;
+        bar.append(text);
+        timeline.append(bar);
+      }
+      updatePlayhead();
+      try {
+        output.textContent = serialize();
+        status.textContent = "";
+        status.className = "status";
+      } catch (error) {
+        status.textContent = error.message;
+        status.className = "status error";
+      }
+    }
+
+    function updatePlayhead() {
+      let playhead = timeline.querySelector(".playhead");
+      if (!playhead) {
+        playhead = document.createElement("div");
+        playhead.className = "playhead";
+        timeline.append(playhead);
+      }
+      playhead.style.left = `${Math.max(0, Math.min(100,
+        videoElement.currentTime / timelineEnd * 100))}%`;
+    }
+
+    function render() {
+      pulsesElement.replaceChildren();
+      pulses.forEach((pulse, index) => {
+        const row = document.createElement("div");
+        row.className = "pulse";
+        const start = numberField("Start (seconds)", "start", pulse.start, 0.01, 0, 86400, index);
+        const duration = numberField("Duration (seconds)", "duration", pulse.duration, 0.01, 0.01, 10, index);
+        const low = numberField("Low motor", "low", pulse.low, 0.01, 0, 1, index);
+        const high = numberField("High motor", "high", pulse.high, 0.01, 0, 1, index);
+        row.append(start, duration, low, high);
+        const remove = document.createElement("button");
+        remove.textContent = "Remove";
+        remove.addEventListener("click", () => {
+          pulses.splice(index, 1);
+          render();
+        });
+        row.append(remove);
+        pulsesElement.append(row);
+      });
+      refreshPreview();
+    }
+
+    function serialize() {
+      const sorted = [...pulses].sort((a, b) => a.start - b.start);
+      if (sorted.length > 256) throw new Error("A file can contain at most 256 pulses.");
+      const bpm = Number(document.querySelector("#chartBpm").value);
+      const beatsPerBar = Number(document.querySelector("#beatsPerBar").value);
+      const name = document.querySelector("#chartName").value;
+      if (!name || name.length > 80 || !Number.isInteger(bpm) || bpm < 1 || bpm > 400 ||
+          !Number.isInteger(beatsPerBar) || beatsPerBar < 1 || beatsPerBar > 64) {
+        throw new Error("Chart name, BPM, or beats-per-bar value is invalid.");
+      }
+      let end = 0;
+      const events = [];
+      for (const pulse of sorted) {
+        if (![pulse.start, pulse.duration, pulse.low, pulse.high].every(Number.isFinite) ||
+            pulse.start < 0 || pulse.start > 86400 ||
+            pulse.duration <= 0 || pulse.duration > 10 ||
+            pulse.low < 0 || pulse.low > 1 || pulse.high < 0 || pulse.high > 1) {
+          throw new Error("Values are outside the allowed ranges.");
+        }
+        end = Math.max(end, pulse.start + pulse.duration);
+        if (end > 86400) throw new Error("The sequence cannot exceed 24 hours.");
+        events.push({
+          atMs: Math.round(pulse.start * 1000),
+          durationMs: Math.round(pulse.duration * 1000),
+          left: Number(pulse.high.toFixed(3)),
+          right: Number(pulse.low.toFixed(3))
+        });
+      }
+      if (sorted.length === 0) throw new Error("Add at least one pulse.");
+      return JSON.stringify({
+        version: 1,
+        name,
+        bpm,
+        beatsPerBar,
+        events
+      }, null, 2) + "\n";
+    }
+
+    document.querySelector("#add").addEventListener("click", () => {
+      const last = pulses.reduce((end, pulse) => Math.max(end, pulse.start + pulse.duration), 0);
+      pulses.push({ start: last + 0.05, duration: 0.1, low: 0.5, high: 0.5 });
+      render();
+    });
+
+    document.querySelector("#export").addEventListener("click", () => {
+      try {
+        const blob = new Blob([serialize()], { type: "application/json;charset=utf-8" });
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = "yarara.haptics";
+        link.click();
+        URL.revokeObjectURL(link.href);
+        status.textContent = "Downloaded effect.haptics";
+        status.className = "status";
+      } catch (error) {
+        status.textContent = error.message;
+        status.className = "status error";
+      }
+    });
+
+    document.querySelector("#import").addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      try {
+        const chart = JSON.parse(await file.text());
+        if (chart.version !== 1 || !Array.isArray(chart.events)) {
+          throw new Error("Unsupported chart: expected version 1 and an events array.");
+        }
+        if (chart.name !== undefined) document.querySelector("#chartName").value = chart.name;
+        if (chart.bpm !== undefined) document.querySelector("#chartBpm").value = chart.bpm;
+        if (chart.beatsPerBar !== undefined) {
+          document.querySelector("#beatsPerBar").value = chart.beatsPerBar;
+        }
+        const imported = chart.events.map(event => ({
+          start: Number(event.atMs) / 1000,
+          duration: Number(event.durationMs) / 1000,
+          high: Number(event.left),
+          low: Number(event.right)
+        }));
+        const previous = pulses;
+        pulses = imported;
+        try {
+          serialize();
+        } catch (error) {
+          pulses = previous;
+          throw error;
+        }
+        render();
+        status.textContent = `Loaded ${file.name}`;
+        status.className = "status";
+      } catch (error) {
+        status.textContent = error.message;
+        status.className = "status error";
+      } finally {
+        fileInput.value = "";
+      }
+    });
+
+    function findHapticGamepad() {
+      return [...(navigator.getGamepads?.() || [])].find(gamepad =>
+        gamepad && gamepad.connected &&
+        (gamepad.vibrationActuator || gamepad.hapticActuators?.length)
+      );
+    }
+
+    function playBrowserPulse(pulse, remainingSeconds) {
+      const pad = findHapticGamepad();
+      if (pad) {
+        const actuator = pad.vibrationActuator || pad.hapticActuators[0];
+        actuator.playEffect?.("dual-rumble", {
+          duration: remainingSeconds * 1000,
+          weakMagnitude: pulse.low,
+          strongMagnitude: pulse.high
+        });
+      } else if (navigator.vibrate) {
+        navigator.vibrate(Math.round(remainingSeconds * 1000));
+      }
+    }
+
+    function synchronizedPlaybackFrame() {
+      synchronizedFrame = 0;
+      if (!synchronizedPreview || videoElement.paused || videoElement.ended) return;
+      const now = videoElement.currentTime;
+      pulses.forEach((pulse, index) => {
+        if (synchronizedPulses.has(index) || pulse.start > now) return;
+        synchronizedPulses.add(index);
+        const remaining = pulse.start + pulse.duration - now;
+        if (remaining > 0) playBrowserPulse(pulse, remaining);
+      });
+      updatePlayhead();
+      synchronizedFrame = requestAnimationFrame(synchronizedPlaybackFrame);
+    }
+
+    function scheduleSynchronizedPlaybackFrame() {
+      if (!synchronizedFrame) {
+        synchronizedFrame = requestAnimationFrame(synchronizedPlaybackFrame);
+      }
+    }
+
+    function stopSynchronizedPreview() {
+      synchronizedPreview = false;
+      cancelAnimationFrame(synchronizedFrame);
+      synchronizedFrame = 0;
+      if (navigator.vibrate) navigator.vibrate(0);
+      const pad = findHapticGamepad();
+      const actuator = pad && (pad.vibrationActuator || pad.hapticActuators[0]);
+      actuator?.reset?.();
+    }
+
+    document.querySelector("#loadVideo").addEventListener("click", () => videoFileInput.click());
+    videoFileInput.addEventListener("change", () => {
+      const file = videoFileInput.files[0];
+      if (!file) return;
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+      stopSynchronizedPreview();
+      videoElement.pause();
+      videoUrl = URL.createObjectURL(file);
+      videoElement.src = videoUrl;
+      videoElement.load();
+      status.textContent = `Loaded reference video: ${file.name}`;
+      status.className = "status";
+      videoFileInput.value = "";
+    });
+
+    videoElement.addEventListener("loadedmetadata", () => {
+      refreshPreview();
+      status.textContent = `Video ready (${videoElement.duration.toFixed(2)} seconds).`;
+      status.className = "status";
+    });
+    videoElement.addEventListener("timeupdate", updatePlayhead);
+    videoElement.addEventListener("play", () => {
+      if (synchronizedPreview) scheduleSynchronizedPlaybackFrame();
+    });
+    videoElement.addEventListener("pause", () => {
+      if (synchronizedPreview) {
+        cancelAnimationFrame(synchronizedFrame);
+        synchronizedFrame = 0;
+        if (navigator.vibrate) navigator.vibrate(0);
+      }
+    });
+    videoElement.addEventListener("seeking", () => {
+      if (!synchronizedPreview) return;
+      const now = videoElement.currentTime;
+      pulses.forEach((pulse, index) => {
+        if (pulse.start + pulse.duration > now) synchronizedPulses.delete(index);
+      });
+      if (navigator.vibrate) navigator.vibrate(0);
+    });
+    videoElement.addEventListener("ended", stopSynchronizedPreview);
+    window.addEventListener("beforeunload", () => {
+      stopSynchronizedPreview();
+      if (videoUrl) URL.revokeObjectURL(videoUrl);
+    });
+
+    document.querySelector("#markPulse").addEventListener("click", () => {
+      if (!videoUrl || !Number.isFinite(videoElement.currentTime)) {
+        status.textContent = "Load a video first, then mark a pulse at its current position.";
+        status.className = "status error";
+        return;
+      }
+      pulses.push({
+        start: videoElement.currentTime,
+        duration: 0.1,
+        low: 0.7,
+        high: 0.7
+      });
+      render();
+      status.textContent = `Pulse marked at ${videoElement.currentTime.toFixed(3)}s.`;
+      status.className = "status";
+    });
+
+    document.querySelector("#syncPreview").addEventListener("click", async () => {
+      if (synchronizedPreview) {
+        stopSynchronizedPreview();
+        videoElement.pause();
+        return;
+      }
+      try {
+        serialize();
+        if (!videoUrl) throw new Error("Load a reference video first.");
+        synchronizedPulses = new Set();
+        synchronizedPreview = true;
+        videoElement.currentTime = 0;
+        await videoElement.play();
+        scheduleSynchronizedPlaybackFrame();
+        status.textContent = "Playing video with synchronized haptic markers.";
+        status.className = "status";
+      } catch (error) {
+        stopSynchronizedPreview();
+        status.textContent = error.message;
+        status.className = "status error";
+      }
+    });
+
+    for (const id of ["chartName", "chartBpm", "beatsPerBar"]) {
+      document.querySelector(`#${id}`).addEventListener("input", refreshPreview);
+    }
+
+    timeline.addEventListener("click", event => {
+      if (!videoUrl || !Number.isFinite(videoElement.duration)) return;
+      const bounds = timeline.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+      videoElement.currentTime = ratio * videoElement.duration;
+    });
+
+    document.querySelector("#preview").addEventListener("click", async () => {
+      try {
+        const previewPulses = [...pulses].sort((a, b) => a.start - b.start);
+        serialize();
+        const pad = [...(navigator.getGamepads?.() || [])].find(gamepad =>
+          gamepad && (gamepad.vibrationActuator || gamepad.hapticActuators?.length)
+        );
+        if (pad) {
+          const actuator = pad.vibrationActuator || pad.hapticActuators[0];
+          for (const pulse of previewPulses) {
+            setTimeout(() => {
+              const effect = {
+                duration: pulse.duration * 1000,
+                weakMagnitude: pulse.low,
+                strongMagnitude: pulse.high
+              };
+              actuator.playEffect?.("dual-rumble", effect);
+            }, pulse.start * 1000);
+          }
+          status.textContent = `Previewing on ${pad.id}`;
+        } else if (navigator.vibrate) {
+          const maxEnd = Math.max(...previewPulses.map(pulse => pulse.start + pulse.duration));
+          const pattern = [0];
+          let cursor = 0;
+          for (const pulse of previewPulses) {
+            pattern.push(Math.max(0, pulse.start * 1000 - cursor));
+            pattern.push(pulse.duration * 1000);
+            cursor = (pulse.start + pulse.duration) * 1000;
+          }
+          navigator.vibrate(pattern);
+          status.textContent = `Previewing phone vibration (${maxEnd.toFixed(2)}s total)`;
+        } else {
+          status.textContent = "This browser has no vibration API or connected haptic gamepad.";
+        }
+        status.className = "status";
+      } catch (error) {
+        status.textContent = error.message;
+        status.className = "status error";
+      }
+    });
+
+    render();
+  </script>
+</body>
+</html>

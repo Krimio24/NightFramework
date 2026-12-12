@@ -10,4 +10,6 @@ const NightBackendVTable* night_backend_vulkan_vt(void) { return NULL; }
 #if !defined(__APPLE__)
 const NightBackendVTable* night_backend_metal_vt(void) { return NULL; }
 #endif
+#if !defined(__EMSCRIPTEN__)
 const NightBackendVTable* night_backend_webgl_vt(void) { return NULL; }
+#endif

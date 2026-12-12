@@ -44,10 +44,11 @@ static NightBackend default_backend_for_platform(NightPlatform p) {
     switch (p) {
         case NIGHT_PLATFORM_WINDOWS: return NIGHT_BACKEND_DX11;
         case NIGHT_PLATFORM_XBOX:    return NIGHT_BACKEND_DX12;
-        case NIGHT_PLATFORM_ANDROID: return NIGHT_BACKEND_VULKAN;
+        case NIGHT_PLATFORM_ANDROID:
+            return NIGHT_BACKEND_CPU;
         case NIGHT_PLATFORM_IOS:
         case NIGHT_PLATFORM_MACOS:   return NIGHT_BACKEND_METAL;
-        case NIGHT_PLATFORM_WEB:     return NIGHT_BACKEND_CPU;
+        case NIGHT_PLATFORM_WEB:     return NIGHT_BACKEND_WEBGL2;
         case NIGHT_PLATFORM_SWITCH:  return NIGHT_BACKEND_VULKAN;
         default:                     return NIGHT_BACKEND_CPU;
     }
@@ -61,7 +62,7 @@ static const NightBackendVTable* get_vt_for_backend(NightBackend b) {
         case NIGHT_BACKEND_OPENGL:
         case NIGHT_BACKEND_OPENGLES:
         case NIGHT_BACKEND_WEBGL2:
-        case NIGHT_BACKEND_WEBGL1:   return NULL;
+        case NIGHT_BACKEND_WEBGL1:   return night_backend_webgl_vt();
         case NIGHT_BACKEND_METAL:    return night_backend_metal_vt();
         case NIGHT_BACKEND_CPU:
         default:                     return night_backend_cpu_vt();
@@ -84,6 +85,9 @@ NIGHT_API NightConfig night_default_config(void) {
     cfg.enable_audio = true;
     cfg.vsync = true;
     cfg.resizable = true;
+    cfg.antialiasing = NIGHT_ANTIALIASING_FXAA;
+    cfg.enable_ray_traced_shadows = true;
+    cfg.rain_intensity = 0.0f;
     return cfg;
 }
 
@@ -131,11 +135,19 @@ NIGHT_API bool night_is_backend_supported(NightBackend backend) {
     switch (p) {
         case NIGHT_PLATFORM_WINDOWS:
             return backend == NIGHT_BACKEND_DX11;
+        case NIGHT_PLATFORM_ANDROID:
+            return backend == NIGHT_BACKEND_CPU;
         case NIGHT_PLATFORM_LINUX:
             return backend == NIGHT_BACKEND_CPU;
         case NIGHT_PLATFORM_IOS:
         case NIGHT_PLATFORM_MACOS:
             return backend == NIGHT_BACKEND_METAL && night_backend_metal_vt() != NULL;
+        case NIGHT_PLATFORM_WEB:
+#if defined(__EMSCRIPTEN__)
+            return backend == NIGHT_BACKEND_WEBGL2 && night_backend_webgl_vt() != NULL;
+#else
+            return false;
+#endif
         default:
             return false;
     }
@@ -154,7 +166,6 @@ NIGHT_API bool night_set_backend(NightBackend backend) {
     if (g_night.backend_vt && g_night.backend_vt->shutdown) {
         g_night.backend_vt->shutdown();
     }
-
     if (next_vt->init && next_vt->init(g_night.native_window, g_night.width, g_night.height, g_night.config.vsync)) {
         g_night.backend_vt = next_vt;
         g_night.active_backend = backend;
@@ -173,6 +184,65 @@ NIGHT_API bool night_set_backend(NightBackend backend) {
         return false;
     }
     return false;
+}
+
+NIGHT_API bool night_set_antialiasing(NightAntialiasing mode) {
+    if (mode != NIGHT_ANTIALIASING_NONE && mode != NIGHT_ANTIALIASING_FXAA) {
+        return false;
+    }
+    if (!g_night.initialized) return false;
+    if (mode == NIGHT_ANTIALIASING_FXAA && !g_night.antialias_buffer) {
+        size_t count = (size_t)g_night.fb_width * (size_t)g_night.fb_height;
+        if (!count || count > SIZE_MAX / sizeof(uint32_t)) return false;
+        g_night.antialias_buffer = (uint32_t*)malloc(count * sizeof(uint32_t));
+        if (!g_night.antialias_buffer) return false;
+    } else if (mode == NIGHT_ANTIALIASING_NONE) {
+        free(g_night.antialias_buffer);
+        g_night.antialias_buffer = NULL;
+    }
+    g_night.config.antialiasing = mode;
+    return true;
+}
+
+NIGHT_API NightAntialiasing night_get_antialiasing(void) {
+    return g_night.config.antialiasing;
+}
+
+NIGHT_API bool night_set_rain_intensity(float intensity) {
+    if (!isfinite(intensity) || intensity < 0.0f || intensity > 1.0f ||
+        !g_night.initialized) {
+        return false;
+    }
+    if (intensity > 0.0f && !g_night.rain_buffer) {
+        size_t count = (size_t)g_night.fb_width * (size_t)g_night.fb_height;
+        if (!count || count > SIZE_MAX / sizeof(uint32_t)) return false;
+        g_night.rain_buffer = (uint32_t*)malloc(count * sizeof(uint32_t));
+        if (!g_night.rain_buffer) return false;
+    } else if (intensity == 0.0f) {
+        free(g_night.rain_buffer);
+        g_night.rain_buffer = NULL;
+    }
+    g_night.config.rain_intensity = intensity;
+    return true;
+}
+
+NIGHT_API float night_get_rain_intensity(void) {
+    return g_night.config.rain_intensity;
+}
+
+NIGHT_API bool night_ray_traced_shadows_supported(void) {
+    return night_dxr_shadows_supported();
+}
+
+NIGHT_API bool night_set_ray_traced_shadows(bool enabled) {
+    if (!g_night.initialized) return false;
+    if (enabled && (g_night.active_backend != NIGHT_BACKEND_DX11 ||
+                    !night_dxr_shadows_supported())) {
+        fprintf(stderr, "[NightFramework] Ray-traced shadows require DXR-capable hardware and the DirectX backend.\n");
+        return false;
+    }
+    g_night.config.enable_ray_traced_shadows = enabled;
+    return true;
 }
 
 static double g_last_time = 0.0;
@@ -206,6 +276,20 @@ NIGHT_API bool night_init(const NightConfig* config) {
     memset(&g_night, 0, sizeof(g_night));
 
     g_night.config = config ? *config : night_default_config();
+    if (g_night.config.antialiasing != NIGHT_ANTIALIASING_NONE &&
+        g_night.config.antialiasing != NIGHT_ANTIALIASING_FXAA) {
+        fprintf(stderr, "[NightFramework] Invalid antialiasing mode: %d\n",
+                (int)g_night.config.antialiasing);
+        memset(&g_night, 0, sizeof(g_night));
+        return false;
+    }
+    if (!isfinite(g_night.config.rain_intensity) ||
+        g_night.config.rain_intensity < 0.0f ||
+        g_night.config.rain_intensity > 1.0f) {
+        fprintf(stderr, "[NightFramework] Rain intensity must be between 0.0 and 1.0.\n");
+        memset(&g_night, 0, sizeof(g_night));
+        return false;
+    }
     if (g_night.config.window_style < NIGHT_WINDOW_STYLE_NATIVE ||
         g_night.config.window_style > NIGHT_WINDOW_STYLE_LIQUID_GLASS) {
         fprintf(stderr, "[NightFramework] Invalid window style: %d\n",
@@ -258,6 +342,8 @@ NIGHT_API bool night_init(const NightConfig* config) {
         night_platform_window_destroy();
         free(g_night.framebuffer);
         free(g_night.overlay_framebuffer);
+        free(g_night.antialias_buffer);
+        free(g_night.rain_buffer);
         free(g_night.depthbuffer);
         free(g_night.window_scratch);
         free(g_night.pbr_vertices);
@@ -295,6 +381,8 @@ NIGHT_API void night_shutdown(void) {
     night_platform_window_destroy();
     free(g_night.framebuffer);
     free(g_night.overlay_framebuffer);
+    free(g_night.antialias_buffer);
+    free(g_night.rain_buffer);
     free(g_night.depthbuffer);
     free(g_night.window_scratch);
     free(g_night.pbr_vertices);

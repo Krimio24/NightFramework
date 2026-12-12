@@ -4,6 +4,9 @@ cbuffer PBRConstants : register(b0) {
     float4 camera_position;
     float4 light_direction_intensity;
     float4 light_color;
+    float4 raytraced_shadows;
+    float4 fog_color;
+    float4 fog_parameters;
 };
 
 struct VertexInput {
@@ -11,6 +14,7 @@ struct VertexInput {
     float3 normal : NORMAL;
     float4 base_color : COLOR0;
     float3 material : TEXCOORD0;
+    float ray_visibility : TEXCOORD1;
 };
 
 struct VertexOutput {
@@ -20,6 +24,7 @@ struct VertexOutput {
     float4 base_color : COLOR0;
     float3 material : TEXCOORD2;
     float4 light_position : TEXCOORD3;
+    float ray_visibility : TEXCOORD4;
 };
 
 VertexOutput main(VertexInput input) {
@@ -32,5 +37,6 @@ VertexOutput main(VertexInput input) {
     output.world_normal = normalize(input.normal);
     output.base_color = input.base_color;
     output.material = input.material;
+    output.ray_visibility = input.ray_visibility;
     return output;
 }

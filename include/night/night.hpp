@@ -47,10 +47,86 @@ public:
     }
 
     void setPosition(float x, float y) { night_sprite_set_position(handle_, x, y); }
+    bool setScale(float x, float y) { return night_sprite_set_scale(handle_, x, y); }
     bool load(const std::string& path, ImageFormat format = PNG) {
         return graphics.load(path, format);
     }
+    bool loadSparrow(const std::string& imagePath, const std::string& atlasPath,
+                     const std::string& animationPrefix, float framesPerSecond = 24.0f,
+                     bool loop = true) {
+        return night_sprite_load_sparrow(handle_, imagePath.c_str(), atlasPath.c_str(),
+                                         animationPrefix.c_str(), framesPerSecond, loop);
+    }
+    bool loadTextureAtlas(const std::string& imagePath, const std::string& atlasPath) {
+        return night_sprite_load_texture_atlas(handle_, imagePath.c_str(), atlasPath.c_str());
+    }
+    bool loadAnimateAtlas(const std::string& imagePath, const std::string& atlasPath,
+                          const std::string& animationPath,
+                          const std::string& initialAnimation, bool loop = true) {
+        return night_sprite_load_animate_atlas(handle_, imagePath.c_str(), atlasPath.c_str(),
+            animationPath.c_str(), initialAnimation.c_str(), loop);
+    }
+    bool addAnimation(const std::string& name, const size_t* frameIndices,
+                      size_t frameCount, float framesPerSecond, bool loop = true) {
+        return night_sprite_add_animation(handle_, name.c_str(), frameIndices, frameCount,
+                                          framesPerSecond, loop);
+    }
+    bool playAnimation(const std::string& name, bool loop = true) {
+        return night_sprite_play_animation(handle_, name.c_str(), loop);
+    }
+    bool play(const std::string& animationPrefix, float framesPerSecond = 24.0f,
+              bool loop = true) {
+        return night_sprite_play(handle_, animationPrefix.c_str(), framesPerSecond, loop);
+    }
+    void update(float deltaTime) { night_sprite_update(handle_, deltaTime); }
+    size_t frameCount() const { return night_sprite_frame_count(handle_); }
+    size_t frameIndex() const { return night_sprite_frame_index(handle_); }
     void draw() const { night_sprite_draw(handle_); }
+};
+
+class Font {
+    NightFont* handle_;
+
+public:
+    Font() : handle_(nullptr) {}
+    ~Font() { night_font_destroy(handle_); }
+    Font(const Font&) = delete;
+    Font& operator=(const Font&) = delete;
+    Font(Font&& other) noexcept : handle_(other.handle_) {
+        other.handle_ = nullptr;
+    }
+    Font& operator=(Font&& other) noexcept {
+        if (this != &other) {
+            night_font_destroy(handle_);
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+
+    bool load(const char* assetPath, int pixelHeight) {
+        NightFont* loaded = night_font_load(assetPath, pixelHeight);
+        if (!loaded) return false;
+        night_font_destroy(handle_);
+        handle_ = loaded;
+        return true;
+    }
+    bool load(const std::string& assetPath, int pixelHeight) {
+        return load(assetPath.c_str(), pixelHeight);
+    }
+    void draw(float x, float y, const char* text, float scale, NightColor color) const {
+        night_font_draw(handle_, x, y, text, scale, color);
+    }
+    void draw(float x, float y, const std::string& text, float scale,
+              NightColor color) const {
+        draw(x, y, text.c_str(), scale, color);
+    }
+    float measure(const char* text, float scale = 1.0f) const {
+        return night_font_measure(handle_, text, scale);
+    }
+    float measure(const std::string& text, float scale = 1.0f) const {
+        return measure(text.c_str(), scale);
+    }
 };
 
 class Audio {
@@ -111,6 +187,12 @@ public:
         night_app_set_directional_light(light);
     }
     static void drawRect2D(NightRect r, NightColor c) { night_app_draw_rect_2d(r, c); }
+    static void drawGradientRect2D(NightRect r, NightColor topLeft,
+                                   NightColor topRight, NightColor bottomLeft,
+                                   NightColor bottomRight) {
+        night_app_draw_gradient_rect_2d(
+            r, topLeft, topRight, bottomLeft, bottomRight);
+    }
     static void drawCircle2D(NightVec2 center, float radius, NightColor c) {
         night_app_draw_circle_2d(center, radius, c);
     }
@@ -158,6 +240,20 @@ public:
     static void endFrame() { night_end_frame(); }
     static bool setBackend(NightBackend backend) { return night_set_backend(backend); }
     static NightBackend getBackend() { return night_get_backend(); }
+    static bool setAntialiasing(NightAntialiasing mode) {
+        return night_set_antialiasing(mode);
+    }
+    static NightAntialiasing getAntialiasing() { return night_get_antialiasing(); }
+    static bool setRainIntensity(float intensity) {
+        return night_set_rain_intensity(intensity);
+    }
+    static float getRainIntensity() { return night_get_rain_intensity(); }
+    static bool rayTracedShadowsSupported() {
+        return night_ray_traced_shadows_supported();
+    }
+    static bool setRayTracedShadows(bool enabled) {
+        return night_set_ray_traced_shadows(enabled);
+    }
     static NightPlatform getPlatform() { return night_get_platform(); }
     static bool setWindowStyle(NightWindowStyle style) { return night_window_set_style(style); }
     static NightWindowStyle getWindowStyle() { return night_window_get_style(); }
@@ -183,6 +279,27 @@ public:
     static bool gamepadRumble(int32_t index, float lowFrequency,
                               float highFrequency, float durationSec) {
         return night_gamepad_rumble(index, lowFrequency, highFrequency, durationSec);
+    }
+    static NightHaptics* createHaptics() {
+        return night_haptics_create();
+    }
+    static bool loadHaptics(NightHaptics* haptics, const char* assetPath) {
+        return night_haptics_load(haptics, assetPath);
+    }
+    static bool loadHaptics(NightHaptics* haptics, const std::string& assetPath) {
+        return loadHaptics(haptics, assetPath.c_str());
+    }
+    static bool playHaptics(NightHaptics* haptics, int32_t gamepadIndex = -1) {
+        return night_haptics_play(haptics, gamepadIndex);
+    }
+    static bool updateHaptics(NightHaptics* haptics, float deltaTime) {
+        return night_haptics_update(haptics, deltaTime);
+    }
+    static void stopHaptics(NightHaptics* haptics) {
+        night_haptics_stop(haptics);
+    }
+    static void destroyHaptics(NightHaptics* haptics) {
+        night_haptics_destroy(haptics);
     }
     static size_t touchCount() { return night_touch_count(); }
     static bool touch(size_t index, NightTouchPoint& point) {

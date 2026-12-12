@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,8 @@ from tools.night import (
     build_web_project,
     new_project,
     read_manifest,
+    stage_lua_scripts,
+    transpile_source,
     write_msbuild_project,
 )
 
@@ -50,8 +53,10 @@ class NightCliTests(unittest.TestCase):
     def test_builds_web_package_with_expected_files(self):
         manifest = read_manifest(self.root, "web")
         bridge_sources = []
+        commands = []
 
         def fake_run_command(command, _cwd, _label):
+            commands.append(command)
             for argument in command:
                 if str(argument).endswith("night_web_bridge.cpp"):
                     bridge_sources.append(Path(argument).read_text())
@@ -78,12 +83,66 @@ class NightCliTests(unittest.TestCase):
         self.assertIn("night_web_gamepad_rumble", bridge_sources[0])
         self.assertIn("navigator.vibrate", bridge_sources[0])
         self.assertIn("resumePendingAudio", bridge_sources[0])
+        self.assertIn("night_js_webgl_init_impl", bridge_sources[0])
+        self.assertIn('getContext("webgl2"', bridge_sources[0])
+        self.assertTrue(any(str(argument).endswith("night_backend_webgl.c")
+                            for argument in commands[0]))
+        self.assertIn("-sMIN_WEBGL_VERSION=2", commands[0])
+        self.assertIn("-sFETCH=1", commands[0])
+        self.assertIn("-sMIN_WEBGL_VERSION=2", commands[1])
         audio_play_impl = bridge_sources[0].split(
             "EM_JS(int, night_js_audio_play_impl", 1
         )[1].split("EM_JS(void, night_js_audio_stop_impl", 1)[0]
         self.assertIn("Module.__nightAudioPending = true;", audio_play_impl)
         self.assertNotIn("audio.play()", audio_play_impl)
         self.assertIn(b"NIGHTPAK", (self.root / "assets.pak").read_bytes())
+
+    def test_builds_chromeos_pwa_package(self):
+        manifest = read_manifest(self.root, "chromeos")
+        build_marker = ["first"]
+
+        def fake_run_command(command, _cwd, _label):
+            output = Path(command[command.index("-o") + 1])
+            if output.suffix == ".js":
+                output.write_text(f"// fake emscripten output {build_marker[0]}\n")
+                output.with_suffix(".wasm").write_bytes(b"game wasm")
+            else:
+                output.write_bytes(b"framework wasm")
+
+        with patch("tools.night.find_emscripten", side_effect=lambda _manifest, key, *_: key), \
+             patch("tools.night.run_command", side_effect=fake_run_command):
+            result = build_web_project(manifest)
+
+        output = self.root / ".night" / "chromeos"
+        self.assertEqual(result, output / "App.html")
+        self.assertTrue((output / "game.js").is_file())
+        self.assertTrue((output / "game.wasm").is_file())
+        self.assertTrue((output / "NightFramework.wasm").is_file())
+
+        app_html = (output / "App.html").read_text()
+        self.assertIn('rel="manifest" href="./manifest.webmanifest"', app_html)
+        self.assertIn("serviceWorker.register('./service-worker.js')", app_html)
+        pwa_manifest = json.loads((output / "manifest.webmanifest").read_text())
+        self.assertEqual(pwa_manifest["display"], "standalone")
+        self.assertEqual(pwa_manifest["start_url"], "./App.html")
+        self.assertEqual(len(pwa_manifest["icons"]), 2)
+        self.assertIn('"./NightFramework.wasm"', (output / "service-worker.js").read_text())
+        for icon in ("icon-192.png", "icon-512.png"):
+            self.assertTrue((output / icon).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        first_cache = next(
+            line for line in (output / "service-worker.js").read_text().splitlines()
+            if line.startswith("const CACHE_NAME")
+        )
+
+        build_marker[0] = "second"
+        with patch("tools.night.find_emscripten", side_effect=lambda _manifest, key, *_: key), \
+             patch("tools.night.run_command", side_effect=fake_run_command):
+            build_web_project(manifest)
+        second_cache = next(
+            line for line in (output / "service-worker.js").read_text().splitlines()
+            if line.startswith("const CACHE_NAME")
+        )
+        self.assertNotEqual(first_cache, second_cache)
 
     def test_msbuild_separates_intermediate_link_artifacts(self):
         manifest = read_manifest(self.root)
@@ -149,27 +208,93 @@ class NightCliTests(unittest.TestCase):
                 new_project(destination, "App", "cpp", framework)
             self.assertEqual(config.read_text(), "custom = true\n")
 
-    def test_new_android_project_uses_java_and_native_android_template(self):
+    def test_removed_haxe_language_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "HaxeApp"
+            framework = Path(__file__).resolve().parents[1]
+            with self.assertRaisesRegex(NightBuildError, "Choose one of"):
+                new_project(destination, "HaxeApp", "hx", framework)
+
+    def test_new_lua_project_bundles_scripts_and_generates_native_entry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "LuaApp"
+            framework = Path(__file__).resolve().parents[1]
+            new_project(destination, "LuaApp", "lua", framework)
+
+            manifest = read_manifest(destination)
+            self.assertEqual(manifest["platform"], "windows")
+            self.assertEqual(manifest["extension"], ".lua")
+            self.assertEqual(
+                [path.relative_to(destination).as_posix() for path in manifest["scene_scripts"]],
+                ["scenes/MainScene.lua"],
+            )
+            generated_root = destination / ".night" / "generated"
+            sources, libraries = transpile_source(manifest, generated_root)
+            wrapper = sources[0].read_text()
+            self.assertEqual(libraries, [])
+            self.assertIn('night_run_lua_game(&config, "src/main.lua")', wrapper)
+            self.assertTrue((destination / "src" / "main.lua").is_file())
+            scene_source = (destination / "scenes" / "MainScene.lua").read_text()
+            self.assertIn('night.model.load("models/cube.obj")', scene_source)
+            self.assertIn("night.graphics.model(model, {", scene_source)
+            self.assertIn("night.graphics.cube({", scene_source)
+            self.assertTrue((destination / "assets" / "models" / "cube.obj").is_file())
+
+            binary_dir = destination / ".night" / "windows" / "Release"
+            stage_lua_scripts(manifest, binary_dir)
+            self.assertEqual(
+                (binary_dir / "src" / "main.lua").read_bytes(),
+                (destination / "src" / "main.lua").read_bytes(),
+            )
+            self.assertEqual(
+                (binary_dir / "scenes" / "MainScene.lua").read_bytes(),
+                (destination / "scenes" / "MainScene.lua").read_bytes(),
+            )
+
+            project_dir = destination / ".night" / "msbuild-src"
+            generated_root = project_dir / "generated"
+            generated_root.mkdir(parents=True)
+            framework_project, _, _ = write_msbuild_project(
+                manifest, project_dir, sources, generated_root, [], binary_dir
+            )
+            framework_xml = framework_project.read_text()
+            self.assertIn("night_lua.c", framework_xml)
+            self.assertIn("night_model.c", framework_xml)
+            self.assertIn("lapi.c", framework_xml)
+            self.assertIn("third_party\\lua-5.4.8\\src", framework_xml)
+
+    def test_lua_is_rejected_for_web_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "LuaApp"
+            framework = Path(__file__).resolve().parents[1]
+            new_project(destination, "LuaApp", "lua", framework)
+            with self.assertRaisesRegex(NightBuildError, "Windows, Linux, and macOS"):
+                read_manifest(destination, "web")
+
+    def test_new_android_project_uses_cpp_and_ndk_entry(self):
         with tempfile.TemporaryDirectory() as temporary:
             destination = Path(temporary) / "MobileApp"
             framework = Path(__file__).resolve().parents[1]
-            new_project(destination, "MobileApp", "java", framework)
+            new_project(destination, "MobileApp", "cpp", framework, platform="android")
 
             manifest = read_manifest(destination)
             self.assertEqual(manifest["platform"], "android")
-            self.assertEqual(manifest["extension"], ".java")
-            self.assertTrue((destination / "src" / "MainGame.java").is_file())
-            self.assertTrue((destination / "scenes" / "MainScene.java").is_file())
-            scene_source = (destination / "scenes" / "MainScene.java").read_text()
-            self.assertIn("NightGame", scene_source)
-            self.assertIn("NightMusicHaptics", scene_source)
-            self.assertIn("music.start()", scene_source)
-            self.assertNotIn("NightInput.vibrate", scene_source)
-            haptics_source = (
-                framework / "platforms" / "android" / "src" / "main" /
-                "java" / "night" / "android" / "NightMusicHaptics.java"
-            ).read_text()
-            self.assertIn("HapticGenerator", haptics_source)
+            self.assertEqual(manifest["extension"], ".cpp")
+            self.assertTrue((destination / "src" / "main.cpp").is_file())
+            self.assertTrue((destination / "scenes" / "MainScene.cpp").is_file())
+            self.assertIn("night_run_game", (destination / "src" / "main.cpp").read_text())
+
+    def test_new_chromeos_project_uses_webassembly_target(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            destination = Path(temporary) / "ChromeGame"
+            framework = Path(__file__).resolve().parents[1]
+            new_project(destination, "ChromeGame", "cpp", framework, platform="chromeos")
+
+            manifest = read_manifest(destination)
+            self.assertEqual(manifest["platform"], "chromeos")
+            self.assertEqual(manifest["extension"], ".cpp")
+            self.assertTrue((destination / "src" / "main.cpp").is_file())
+            self.assertTrue((destination / "scenes" / "MainScene.cpp").is_file())
 
     def test_new_ios_project_uses_swift_host_and_scene(self):
         with tempfile.TemporaryDirectory() as temporary:

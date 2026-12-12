@@ -23,7 +23,64 @@ typedef struct NightPBRVertex {
     float metallic;
     float roughness;
     float ambient_occlusion;
+    float ray_visibility;
 } NightPBRVertex;
+
+typedef struct NightSpriteFrame {
+    char name[128];
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+    int32_t frame_x;
+    int32_t frame_y;
+} NightSpriteFrame;
+
+typedef struct NightSpritePart {
+    size_t frame_index;
+    float transform[6];
+} NightSpritePart;
+
+typedef struct NightSpritePose {
+    NightSpritePart* parts;
+    size_t part_count;
+    size_t part_capacity;
+} NightSpritePose;
+
+typedef struct NightSpriteAnimation {
+    char name[128];
+    NightSpritePose* poses;
+    size_t pose_count;
+    float frames_per_second;
+    bool loop;
+} NightSpriteAnimation;
+
+struct NightSprite {
+    uint32_t* pixels;
+    int32_t width;
+    int32_t height;
+    float x;
+    float y;
+    float scale_x;
+    float scale_y;
+    NightSpriteFrame* atlas_frames;
+    size_t atlas_frame_count;
+    size_t* animation_frames;
+    size_t animation_frame_count;
+    size_t current_animation_frame;
+    float animation_frames_per_second;
+    float animation_time;
+    bool animation_loop;
+    NightSpriteAnimation* animations;
+    size_t animation_count;
+    size_t active_animation_index;
+    bool named_animation_active;
+};
+
+struct NightModel {
+    NightVec3* triangle_vertices;
+    size_t vertex_count;
+};
 
 typedef struct NightGamepadState {
     bool connected;
@@ -52,6 +109,8 @@ typedef struct NightState {
     /* Software framebuffer (RGBA8) used by CPU rasterizer & uploaded by DX11/DX12/GL/Vulkan/Metal/WebGL2/WebGL1 */
     uint32_t* framebuffer;
     uint32_t* overlay_framebuffer;
+    uint32_t* antialias_buffer;
+    uint32_t* rain_buffer;
     uint32_t* draw_target;
     uint32_t* window_scratch;
     size_t window_scratch_capacity;
@@ -64,6 +123,10 @@ typedef struct NightState {
     NightVec3 cam_eye;
     bool camera_set;
     NightDirectionalLight directional_light;
+    bool fog_enabled;
+    NightColor fog_color;
+    float fog_start;
+    float fog_end;
     NightPBRVertex* pbr_vertices;
     size_t pbr_vertex_count;
     size_t pbr_vertex_capacity;
@@ -115,6 +178,11 @@ void night_platform_present_pixels(const uint32_t* rgba_pixels,
 bool night_fb_resize(int32_t w, int32_t h);
 uint32_t* night_fb_set_draw_target(uint32_t* target);
 void night_fb_composite_overlay(void);
+void night_fb_apply_fxaa(const uint32_t* source, uint32_t* destination,
+                         int32_t width, int32_t height);
+void night_fb_apply_rain(const uint32_t* source, uint32_t* destination,
+                         int32_t width, int32_t height, float time,
+                         float intensity);
 bool night_assets_open(const char* path);
 void night_assets_close(void);
 bool night_audio_platform_play_ogg(const uint8_t* data, size_t size,
@@ -127,8 +195,26 @@ void night_audio_platform_set_volume(float volume);
 void night_audio_platform_shutdown(void);
 void night_fb_blit_rgba(const uint32_t* pixels, int32_t width, int32_t height,
                         int32_t x, int32_t y);
+void night_fb_blit_rgba_region(const uint32_t* pixels, int32_t width, int32_t height,
+                               int32_t source_x, int32_t source_y,
+                               int32_t source_width, int32_t source_height,
+                               int32_t x, int32_t y);
+void night_fb_blit_rgba_region_transform(const uint32_t* pixels, int32_t width,
+                                         int32_t height, int32_t source_x,
+                                         int32_t source_y, int32_t source_width,
+                                         int32_t source_height,
+                                         const float transform[6]);
+void night_sprite_clear_animations(NightSprite* sprite);
+bool night_dxr_shadows_initialize(void);
+void night_dxr_shadows_shutdown(void);
+bool night_dxr_shadows_supported(void);
+bool night_dxr_shadows_execute(NightPBRVertex* vertices, size_t vertex_count,
+                               NightVec3 light_direction);
 void night_fb_clear(NightColor c);
 void night_fb_fill_rect(float x, float y, float w, float h, NightColor c);
+void night_fb_fill_gradient_rect(float x, float y, float w, float h,
+                                 NightColor top_left, NightColor top_right,
+                                 NightColor bottom_left, NightColor bottom_right);
 void night_fb_fill_rounded_rect(float x, float y, float w, float h, float radius, NightColor c);
 void night_fb_stroke_rect(float x, float y, float w, float h, float thickness, NightColor c);
 void night_fb_draw_line(float x0, float y0, float x1, float y1, NightColor c);

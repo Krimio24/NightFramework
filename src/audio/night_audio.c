@@ -3,6 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <mmsystem.h>
+#endif
+
 #define NIGHT_AUDIO_MAX_EVENTS 64
 #define NIGHT_AUDIO_MAX_VOICES 64
 #define NIGHT_AUDIO_NAME_CAPACITY 64
@@ -68,6 +73,7 @@ NIGHT_API bool night_audio_init(uint32_t sample_rate) {
 }
 
 NIGHT_API void night_audio_shutdown(void) {
+    night_audio_stop_wav();
     night_audio_platform_shutdown();
     memset(g_events, 0, sizeof(g_events));
     memset(g_voices, 0, sizeof(g_voices));
@@ -140,6 +146,96 @@ NIGHT_API void night_audio_music_set_volume(float volume) {
     }
     g_music_volume = clamp_float(volume, 0.0f, 1.0f);
     night_audio_platform_set_volume(g_music_volume);
+}
+
+static uint16_t audio_read_u16_le(const uint8_t* data) {
+    return (uint16_t)data[0] | (uint16_t)((uint16_t)data[1] << 8);
+}
+
+static uint32_t audio_read_u32_le(const uint8_t* data) {
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static bool audio_read_wav(
+    const char* asset_path, const uint8_t** data_out, size_t* size_out,
+    uint32_t* byte_rate_out, uint32_t* data_size_out
+) {
+    const uint8_t* data = NULL;
+    size_t size = 0;
+    if (!asset_path || !night_asset_read(asset_path, &data, &size) || size < 12 ||
+        memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) {
+        return false;
+    }
+
+    uint64_t riff_end = (uint64_t)audio_read_u32_le(data + 4) + 8u;
+    if (riff_end > size || riff_end < 12) return false;
+    bool has_format = false;
+    bool has_data = false;
+    uint32_t byte_rate = 0;
+    uint32_t data_size = 0;
+    uint64_t offset = 12;
+    while (offset + 8 <= riff_end) {
+        const uint8_t* chunk = data + (size_t)offset;
+        uint32_t chunk_size = audio_read_u32_le(chunk + 4);
+        uint64_t chunk_data = offset + 8;
+        if ((uint64_t)chunk_size > riff_end - chunk_data) return false;
+        if (memcmp(chunk, "fmt ", 4) == 0) {
+            if (chunk_size < 16) return false;
+            uint16_t channels = audio_read_u16_le(data + (size_t)chunk_data + 2);
+            uint32_t sample_rate = audio_read_u32_le(data + (size_t)chunk_data + 4);
+            byte_rate = audio_read_u32_le(data + (size_t)chunk_data + 8);
+            if (!channels || !sample_rate || !byte_rate) return false;
+            has_format = true;
+        } else if (memcmp(chunk, "data", 4) == 0) {
+            data_size = chunk_size;
+            has_data = true;
+        }
+        offset = chunk_data + chunk_size + (chunk_size & 1u);
+    }
+    if (!has_format || !has_data || !data_size || !byte_rate) return false;
+    if (data_out) *data_out = data;
+    if (size_out) *size_out = size;
+    if (byte_rate_out) *byte_rate_out = byte_rate;
+    if (data_size_out) *data_size_out = data_size;
+    return true;
+}
+
+NIGHT_API double night_audio_wav_duration(const char* asset_path) {
+    uint32_t byte_rate = 0;
+    uint32_t data_size = 0;
+    if (!audio_read_wav(asset_path, NULL, NULL, &byte_rate, &data_size)) return 0.0;
+    return (double)data_size / (double)byte_rate;
+}
+
+NIGHT_API bool night_audio_play_wav(const char* asset_path, bool loop) {
+    const uint8_t* data = NULL;
+    if (!audio_read_wav(asset_path, &data, NULL, NULL, NULL)) {
+        fprintf(stderr, "[NightFramework] Invalid or missing WAV asset '%s'.\n",
+                asset_path ? asset_path : "(null)");
+        return false;
+    }
+#if defined(_WIN32)
+    DWORD flags = SND_ASYNC | SND_MEMORY;
+    if (loop) flags |= SND_LOOP;
+    if (!PlaySoundA((LPCSTR)data, NULL, flags)) {
+        fprintf(stderr, "[NightFramework] Windows could not play WAV asset '%s'.\n",
+                asset_path);
+        return false;
+    }
+    return true;
+#else
+    (void)data;
+    (void)loop;
+    fprintf(stderr, "[NightFramework] WAV playback is currently supported on Windows only.\n");
+    return false;
+#endif
+}
+
+NIGHT_API void night_audio_stop_wav(void) {
+#if defined(_WIN32)
+    PlaySoundA(NULL, NULL, 0);
+#endif
 }
 
 #if (!defined(_WIN32) || !defined(_MSC_VER)) && \

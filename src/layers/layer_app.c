@@ -47,24 +47,45 @@ NIGHT_API void night_app_draw_grid(int32_t half_extent, float step, NightColor c
     }
 }
 
-static NightVec3 transform_vertex(NightVec3 v, NightVec3 pos, NightVec3 rot, NightVec3 scale) {
-    v.x *= scale.x; v.y *= scale.y; v.z *= scale.z;
-    float cx = cosf(rot.x), sx = sinf(rot.x);
-    float y1 = v.y * cx - v.z * sx;
-    float z1 = v.y * sx + v.z * cx;
-    v.y = y1; v.z = z1;
+typedef struct NightTransform {
+    NightVec3 position;
+    NightVec3 scale;
+    float cos_x, sin_x;
+    float cos_y, sin_y;
+    float cos_z, sin_z;
+} NightTransform;
 
-    float cy = cosf(rot.y), sy = sinf(rot.y);
-    float x2 = v.x * cy + v.z * sy;
-    float z2 = -v.x * sy + v.z * cy;
-    v.x = x2; v.z = z2;
+static NightTransform make_transform(NightVec3 position, NightVec3 rotation,
+                                     NightVec3 scale) {
+    NightTransform transform;
+    transform.position = position;
+    transform.scale = scale;
+    transform.cos_x = cosf(rotation.x);
+    transform.sin_x = sinf(rotation.x);
+    transform.cos_y = cosf(rotation.y);
+    transform.sin_y = sinf(rotation.y);
+    transform.cos_z = cosf(rotation.z);
+    transform.sin_z = sinf(rotation.z);
+    return transform;
+}
 
-    float cz = cosf(rot.z), sz = sinf(rot.z);
-    float x3 = v.x * cz - v.y * sz;
-    float y3 = v.x * sz + v.y * cz;
-    v.x = x3; v.y = y3;
-
-    return night_vec3(v.x + pos.x, v.y + pos.y, v.z + pos.z);
+static NightVec3 transform_vertex(NightVec3 v, const NightTransform* transform) {
+    v.x *= transform->scale.x;
+    v.y *= transform->scale.y;
+    v.z *= transform->scale.z;
+    float y = v.y * transform->cos_x - v.z * transform->sin_x;
+    float z = v.y * transform->sin_x + v.z * transform->cos_x;
+    v.y = y;
+    v.z = z;
+    float x = v.x * transform->cos_y + v.z * transform->sin_y;
+    z = -v.x * transform->sin_y + v.z * transform->cos_y;
+    v.x = x;
+    v.z = z;
+    x = v.x * transform->cos_z - v.y * transform->sin_z;
+    y = v.x * transform->sin_z + v.y * transform->cos_z;
+    return night_vec3(x + transform->position.x,
+                      y + transform->position.y,
+                      v.z + transform->position.z);
 }
 
 static NightColor shade_color(NightColor base, float factor) {
@@ -90,14 +111,35 @@ NIGHT_API void night_app_draw_cube(NightVec3 position, NightVec3 rotation_rad, N
     };
     static const float face_shade[6] = {1.0f, 0.65f, 0.78f, 0.88f, 1.15f, 0.5f};
 
+    NightTransform transform = make_transform(position, rotation_rad, scale);
     NightVec3 tv[8];
     for (int i = 0; i < 8; ++i) {
-        tv[i] = transform_vertex(verts[i], position, rotation_rad, scale);
+        tv[i] = transform_vertex(verts[i], &transform);
     }
     for (int f = 0; f < 6; ++f) {
         NightColor fc = shade_color(color, face_shade[f]);
         night_fb_draw_triangle_3d(tv[faces[f][0]], tv[faces[f][1]], tv[faces[f][2]], fc);
         night_fb_draw_triangle_3d(tv[faces[f][0]], tv[faces[f][2]], tv[faces[f][3]], fc);
+    }
+}
+
+NIGHT_API void night_app_draw_model(const NightModel* model, NightVec3 position,
+                                    NightVec3 rotation_rad, NightVec3 scale,
+                                    NightColor color) {
+    if (!model || !model->triangle_vertices || model->vertex_count == 0 ||
+        model->vertex_count % 3 != 0 ||
+        !isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z) ||
+        !isfinite(rotation_rad.x) || !isfinite(rotation_rad.y) || !isfinite(rotation_rad.z) ||
+        !isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z)) {
+        return;
+    }
+
+    NightTransform transform = make_transform(position, rotation_rad, scale);
+    for (size_t i = 0; i < model->vertex_count; i += 3) {
+        NightVec3 a = transform_vertex(model->triangle_vertices[i], &transform);
+        NightVec3 b = transform_vertex(model->triangle_vertices[i + 1], &transform);
+        NightVec3 c = transform_vertex(model->triangle_vertices[i + 2], &transform);
+        night_fb_draw_triangle_3d(a, b, c, color);
     }
 }
 
@@ -160,6 +202,7 @@ static bool append_pbr_vertex(NightVec3 position, NightVec3 normal,
     vertex->metallic = material.metallic;
     vertex->roughness = material.roughness;
     vertex->ambient_occlusion = material.ambient_occlusion;
+    vertex->ray_visibility = 1.0f;
     return true;
 }
 
@@ -194,6 +237,7 @@ NIGHT_API bool night_app_draw_cube_pbr(NightVec3 position, NightVec3 rotation_ra
     }
 
     size_t initial_count = g_night.pbr_vertex_count;
+    NightTransform transform = make_transform(position, rotation_rad, scale);
     for (int face = 0; face < 6; ++face) {
         NightVec3 edge_a = night_vec3_sub(verts[faces[face][1]], verts[faces[face][0]]);
         NightVec3 edge_b = night_vec3_sub(verts[faces[face][2]], verts[faces[face][0]]);
@@ -210,13 +254,61 @@ NIGHT_API bool night_app_draw_cube_pbr(NightVec3 position, NightVec3 rotation_ra
         for (int triangle = 0; triangle < 2; ++triangle) {
             for (int corner = 0; corner < 3; ++corner) {
                 NightVec3 world = transform_vertex(
-                    verts[triangles[triangle][corner]], position, rotation_rad, scale);
+                    verts[triangles[triangle][corner]], &transform);
                 if (!append_pbr_vertex(world, normal, material)) {
                     g_night.pbr_vertex_count = initial_count;
                     fprintf(stderr, "[NightFramework] Could not grow the PBR vertex queue.\n");
                     return false;
                 }
             }
+        }
+    }
+    return true;
+}
+
+NIGHT_API bool night_app_draw_model_pbr(const NightModel* model, NightVec3 position,
+                                        NightVec3 rotation_rad, NightVec3 scale,
+                                        NightPBRMaterial material) {
+    if (!model || !model->triangle_vertices || model->vertex_count == 0 ||
+        model->vertex_count % 3 != 0 ||
+        g_night.active_backend != NIGHT_BACKEND_DX11 ||
+        g_night.window_style != NIGHT_WINDOW_STYLE_NATIVE ||
+        !isfinite(material.metallic) || !isfinite(material.roughness) ||
+        !isfinite(material.ambient_occlusion) ||
+        !isfinite(position.x) || !isfinite(position.y) || !isfinite(position.z) ||
+        !isfinite(rotation_rad.x) || !isfinite(rotation_rad.y) || !isfinite(rotation_rad.z) ||
+        !isfinite(scale.x) || !isfinite(scale.y) || !isfinite(scale.z) ||
+        fabsf(scale.x) < 1.0e-6f || fabsf(scale.y) < 1.0e-6f ||
+        fabsf(scale.z) < 1.0e-6f) {
+        return false;
+    }
+
+    material.metallic = clamp_pbr_value(material.metallic, 0.0f, 1.0f);
+    material.roughness = clamp_pbr_value(material.roughness, 0.04f, 1.0f);
+    material.ambient_occlusion = clamp_pbr_value(material.ambient_occlusion, 0.0f, 1.0f);
+    if (!g_night.camera_set) {
+        night_app_set_camera(night_vec3(0, 2, 5), night_vec3(0, 0, 0), 60.0f);
+    }
+    size_t initial_count = g_night.pbr_vertex_count;
+    NightTransform transform = make_transform(position, rotation_rad, scale);
+    for (size_t i = 0; i < model->vertex_count; i += 3) {
+        NightVec3 a = transform_vertex(model->triangle_vertices[i], &transform);
+        NightVec3 b = transform_vertex(model->triangle_vertices[i + 1], &transform);
+        NightVec3 c = transform_vertex(model->triangle_vertices[i + 2], &transform);
+        NightVec3 normal = night_vec3_norm(
+            night_vec3_cross(night_vec3_sub(b, a), night_vec3_sub(c, a)));
+        if (!isfinite(normal.x) || !isfinite(normal.y) || !isfinite(normal.z)) {
+            g_night.pbr_vertex_count = initial_count;
+            fprintf(stderr, "[NightFramework] PBR model contains invalid transformed vertices.\n");
+            return false;
+        }
+        if (night_vec3_len(normal) < 1.0e-6f) continue;
+        if (!append_pbr_vertex(a, normal, material) ||
+            !append_pbr_vertex(b, normal, material) ||
+            !append_pbr_vertex(c, normal, material)) {
+            g_night.pbr_vertex_count = initial_count;
+            fprintf(stderr, "[NightFramework] Could not grow the PBR model vertex queue.\n");
+            return false;
         }
     }
     return true;
@@ -233,8 +325,28 @@ NIGHT_API void night_app_set_directional_light(NightDirectionalLight light) {
     g_night.directional_light = light;
 }
 
+NIGHT_API bool night_app_set_fog(NightColor color, float start_distance,
+                                 float end_distance) {
+    if (!isfinite(start_distance) || !isfinite(end_distance) ||
+        start_distance < 0.0f || end_distance <= start_distance) {
+        return false;
+    }
+    g_night.fog_color = color;
+    g_night.fog_start = start_distance;
+    g_night.fog_end = end_distance;
+    g_night.fog_enabled = true;
+    return true;
+}
+
 NIGHT_API void night_app_draw_rect_2d(NightRect rect, NightColor color) {
     night_fb_fill_rect(rect.x, rect.y, rect.w, rect.h, color);
+}
+
+NIGHT_API void night_app_draw_gradient_rect_2d(
+    NightRect rect, NightColor top_left, NightColor top_right,
+    NightColor bottom_left, NightColor bottom_right) {
+    night_fb_fill_gradient_rect(rect.x, rect.y, rect.w, rect.h,
+                                top_left, top_right, bottom_left, bottom_right);
 }
 
 NIGHT_API void night_app_draw_circle_2d(NightVec2 center, float radius, NightColor color) {
